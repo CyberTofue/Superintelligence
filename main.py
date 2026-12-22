@@ -1,4 +1,4 @@
-"""Entry point that detects the current training stage, resumes when possible, and runs the pipeline."""
+"""Pipeline entry point that detects the current training stage, resumes it, and advances automatically."""
 
 import os
 import time
