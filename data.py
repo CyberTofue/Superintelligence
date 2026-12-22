@@ -1,4 +1,4 @@
-"""Streaming data loaders for the two-phase pretraining mixture and WikiText validation."""
+"""Streaming data pipeline for the two-phase pretraining mixture and WikiText evaluation set."""
 
 from __future__ import annotations
 import itertools
