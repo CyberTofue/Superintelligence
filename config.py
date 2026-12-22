@@ -1,4 +1,4 @@
-"""Central configuration for model architecture, optimization, training stages, checkpoints, and exports."""
+"""Configuration schema for the reasoning model, optimizer, training stages, and artifact paths."""
 
 from dataclasses import dataclass
 
