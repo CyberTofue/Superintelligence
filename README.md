@@ -22,16 +22,16 @@ A modern reasoning-focused language model and full training stack built from scr
 
 | File | Purpose |
 |---|---|
-| `main.py` | Pipeline entry point |
-| `config.py` | Configuration |
-| `tokenizer.py` | Tokenizer loader |
-| `data.py` | Data loading and mixture |
+| `main.py` | Entry point and automatic stage orchestration |
+| `config.py` | Model, optimizer, and training configuration |
+| `tokenizer.py` | Phi-3 tokenizer loader |
+| `data.py` | Streaming data mixture and validation loader |
 | `model.py` | Transformer architecture |
-| `train.py` | Pretraining |
+| `train.py` | Pretraining, optimization, evaluation, and sampling |
 | `sft.py` | Supervised fine-tuning |
-| `grpo.py` | GRPO post-training |
-| `checkpoints.py` | Checkpoint management |
-| `export.py` | Model export |
+| `grpo.py` | GRPO reasoning post-training |
+| `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
+| `export.py` | Hugging Face export |
 
 ## Quickstart
 
