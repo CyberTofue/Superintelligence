@@ -81,4 +81,4 @@ Each export contains Hugging Face-style `model.safetensors`, `config.json`, a `m
 
 ## Configuration
 
-All tuning parameters live in `config.py`. Paths are relative for portability across machines. `micro_batch_size` and `grad_accum_steps` are configurable to match available GPU memory. The `.gitignore` excludes `checkpoints/`, `exports/`, Python caches, and `.env`.
+All tuning parameters live in `config.py`. Paths are relative for portability across machines. `micro_batch_size` and `grad_accum_steps` are configurable to match available GPU memory.

@@ -1,8 +1,0 @@
-__pycache__/
-*.py[cod]
-checkpoints/
-exports/
-*.pt
-*.safetensors
-.env
-.venv/
