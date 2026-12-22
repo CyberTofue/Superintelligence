@@ -1,4 +1,4 @@
-"""Tokenizer loader for the Phi-3 vocabulary and chat template."""
+"""Tokenizer utility that loads the Phi-3 vocabulary, chat template, and padding settings."""
 
 from transformers import AutoTokenizer
 
