@@ -1,3 +1,5 @@
+"""Central configuration for model architecture, optimization, training stages, checkpoints, and exports."""
+
 from dataclasses import dataclass
 
 @dataclass

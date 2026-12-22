@@ -1,3 +1,5 @@
+"""Modern decoder-only transformer with GQA, QK-norm, RoPE, SwiGLU, and hybrid sliding-window attention."""
+
 import math
 import torch
 import torch.nn as nn

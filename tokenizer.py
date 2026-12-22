@@ -1,3 +1,5 @@
+"""Tokenizer loader for the Phi-3 vocabulary and chat template."""
+
 from transformers import AutoTokenizer
 
 def load_tokenizer(name: str = "microsoft/Phi-3-mini-4k-instruct", max_vocab: int | None = None):

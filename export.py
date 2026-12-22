@@ -1,3 +1,5 @@
+"""Manual exporter for the latest completed stage checkpoint set in Hugging Face friendly format."""
+
 import importlib.util
 import json
 import os

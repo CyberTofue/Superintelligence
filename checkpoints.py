@@ -1,3 +1,5 @@
+"""Checkpoint layout helpers for per-stage latest, best, and completion status tracking."""
+
 import json
 import os
 import torch

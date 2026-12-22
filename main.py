@@ -1,3 +1,5 @@
+"""Entry point that detects the current training stage, resumes when possible, and runs the pipeline."""
+
 import os
 import time
 import torch
