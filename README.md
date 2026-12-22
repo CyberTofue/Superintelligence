@@ -15,9 +15,9 @@ A frontier 70M-class reasoning language model and full training stack built from
 
 ## Training Pipeline
 
-1. **Pretraining**: two-phase streamed, weighted mixture of general, math, code, and reasoning data with local `data/` caching, intra-document masking, and instant resume.
+1. **Pretraining**: two-phase streamed, weighted mixture of general, math, code, and reasoning data with local `data/` caching, intra-document attention and boundary loss masking, and instant resume.
 2. **Supervised Fine-Tuning**: multi-domain reasoning SFT (GSM8K, Hendrycks MATH, OpenMathReasoning CoT, AI2 ARC) in a unified `\boxed{}` format with prompt loss masking and held-out validation checkpointing.
-3. **Reasoning RL**: Dr. GRPO + DAPO (unbiased zero-mean advantages, global token-level loss, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts, accuracy + format rewards, held-out accuracy eval).
+3. **Reasoning RL**: Dr. GRPO + DAPO (unbiased zero-mean advantages, global token-level loss, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts, accuracy + format rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
 
 ## Project Structure
 

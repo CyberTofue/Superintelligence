@@ -9,7 +9,7 @@ from checkpoints import build_payload, read_status, save_payload, save_status, s
 from config import Config
 from data import Source, stream_source
 from model import Model
-from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
+from train import _lr_multiplier, _strip_compile_prefix, build_adamw, evaluate as evaluate_lm, load_model_checkpoint
 
 MATH_CONFIGS = (
     "algebra",
@@ -286,40 +286,111 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     return rollouts
 
 
-@torch.no_grad()
-def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> float:
+def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    per_bench = max(1, getattr(cfg, "grpo_eval_samples", 32))
+    out: dict[str, list[tuple[str, str]]] = {}
+
     try:
-        cache_dir = os.path.join(cfg.data_dir, "datasets")
-        os.makedirs(cache_dir, exist_ok=True)
         ds = load_dataset("openai/gsm8k", name="main", split="test", cache_dir=cache_dir)
+        items = []
+        for ex in ds:
+            ans = extract_answer(ex["answer"])
+            if ans is not None:
+                items.append((f"{ex['question']}\n\nPut your final answer inside \\boxed{{}}.", ans))
+                if len(items) >= per_bench:
+                    break
+        if items:
+            out["gsm8k"] = items
     except Exception as exc:
-        print(f"[grpo] eval skipped: {type(exc).__name__}: {exc}")
-        return float("nan")
+        print(f"[grpo] gsm8k eval skipped: {type(exc).__name__}: {exc}")
+
+    try:
+        math_iters = [
+            iter(load_dataset("EleutherAI/hendrycks_math", name=name, split="test", cache_dir=cache_dir))
+            for name in MATH_CONFIGS
+        ]
+        items = []
+        alive = list(range(len(math_iters)))
+        while alive and len(items) < per_bench:
+            for idx in list(alive):
+                if len(items) >= per_bench:
+                    break
+                try:
+                    ex = next(math_iters[idx])
+                except StopIteration:
+                    alive.remove(idx)
+                    continue
+                ans = extract_answer(ex["solution"])
+                if ans is not None:
+                    items.append((f"{ex['problem']}\n\nPut your final answer inside \\boxed{{}}.", ans))
+        if items:
+            out["math"] = items
+    except Exception as exc:
+        print(f"[grpo] math eval skipped: {type(exc).__name__}: {exc}")
+
+    try:
+        arc_iters = [
+            iter(load_dataset("allenai/ai2_arc", name=name, split="test", cache_dir=cache_dir))
+            for name in ("ARC-Challenge", "ARC-Easy")
+        ]
+        items = []
+        alive = list(range(len(arc_iters)))
+        while alive and len(items) < per_bench:
+            for idx in list(alive):
+                if len(items) >= per_bench:
+                    break
+                try:
+                    ex = next(arc_iters[idx])
+                except StopIteration:
+                    alive.remove(idx)
+                    continue
+                ans = _normalize_answer(ex.get("answerKey"))
+                choices = ex.get("choices") or {}
+                texts = choices.get("text") or []
+                labels = choices.get("label") or []
+                if ans is None or not texts:
+                    continue
+                options = "\n".join(f"{label}. {text}" for label, text in zip(labels, texts))
+                items.append((f"{ex['question']}\n{options}\nPut the final answer letter inside \\boxed{{}}.", ans))
+        if items:
+            out["arc"] = items
+    except Exception as exc:
+        print(f"[grpo] arc eval skipped: {type(exc).__name__}: {exc}")
+
+    return out
+
+
+@torch.no_grad()
+def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple[float, dict[str, float]]:
+    benchmarks = _eval_split_examples(cfg)
     was_training = model.training
     model.eval()
     max_prompt = max(1, cfg.max_seq_len - min(cfg.grpo_max_new_tokens, cfg.max_seq_len - 1))
-    n_samples = max(1, getattr(cfg, "grpo_eval_samples", 32))
-    correct = 0
-    total = 0
-    for ex in ds:
-        ans = extract_answer(ex["answer"])
-        if ans is None:
-            continue
-        q = f"{ex['question']}\n\nPut your final answer inside \\boxed{{}}."
-        prompt_text = tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True)
-        prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:]
-        comp_ids = _sample_completion(model, tok, prompt_ids, cfg.grpo_max_new_tokens, 0.0, device)
-        pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
-        if pred == ans:
-            correct += 1
-        total += 1
-        if total >= n_samples:
-            break
+    scores: dict[str, float] = {}
+    for name, items in benchmarks.items():
+        correct = 0
+        for question, ans in items:
+            prompt_text = tok.apply_chat_template([{"role": "user", "content": question}], tokenize=False, add_generation_prompt=True)
+            prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:]
+            comp_ids = _sample_completion(model, tok, prompt_ids, cfg.grpo_max_new_tokens, 0.0, device)
+            pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
+            if pred == ans:
+                correct += 1
+        scores[f"{name}_acc"] = correct / len(items)
+    try:
+        lm_loss, _ = evaluate_lm(model, cfg, tok, device)
+        if lm_loss == lm_loss:
+            scores["lm_loss"] = lm_loss
+    except Exception as exc:
+        print(f"[grpo] general lm eval skipped: {type(exc).__name__}: {exc}")
     if was_training:
         model.train()
-    if total == 0:
-        return float("nan")
-    return correct / total
+    acc_vals = [v for k, v in scores.items() if k.endswith("_acc")]
+    if not acc_vals:
+        return float("nan"), scores
+    return sum(acc_vals) / len(acc_vals), scores
 
 
 def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model, optimizer: torch.optim.Optimizer, cfg: Config, *, complete: bool = False, metrics: dict | None = None) -> None:
@@ -463,12 +534,14 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                 f"lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.1f}s"
             )
         if eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
-            val_acc = evaluate_grpo(model, cfg, tok, device)
+            val_acc, eval_scores = evaluate_grpo(model, cfg, tok, device)
             if val_acc == val_acc:
-                print(f"[grpo eval step {step}] val_acc {val_acc:.4f}")
+                parts = [f"val_acc {val_acc:.4f}"] + [f"{k} {v:.4f}" for k, v in sorted(eval_scores.items())]
+                print(f"[grpo eval step {step}] " + " | ".join(parts))
                 metric_name = "val_acc"
                 latest_metric = val_acc
                 metrics["val_acc"] = val_acc
+                metrics.update(eval_scores)
                 if best_metric is None or val_acc > best_metric:
                     best_metric = val_acc
                     save_grpo_checkpoint(best_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)

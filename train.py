@@ -172,12 +172,14 @@ def evaluate(model: Model, cfg: Config, tok, device: torch.device) -> tuple[floa
     for xb, yb in build_eval_loader(cfg, tok):
         xb = xb.to(device, non_blocking=True)
         yb = yb.to(device, non_blocking=True)
+        targets = yb.masked_fill(xb == eos_id, -100) if eos_id is not None else yb
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             logits = model(xb, eos_token_id=eos_id)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), yb.view(-1), reduction="sum")
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100, reduction="sum")
+        mask = targets != -100
         total_loss += loss.item()
-        correct += (logits.argmax(dim=-1) == yb).sum().item()
-        tokens += yb.numel()
+        correct += int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
+        tokens += int(mask.sum().item())
     if was_training:
         model.train()
     if tokens == 0:
@@ -329,15 +331,18 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                     break
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
+            eos_id = getattr(tok, "eos_token_id", None)
+            targets = yb.masked_fill(xb == eos_id, -100) if eos_id is not None else yb
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = model(xb, eos_token_id=getattr(tok, "eos_token_id", None))
-                raw_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), yb.view(-1))
+                logits = model(xb, eos_token_id=eos_id)
+                raw_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
                 loss = raw_loss / cfg.grad_accum_steps
             loss.backward()
             with torch.no_grad():
+                mask = targets != -100
                 step_loss += raw_loss.item()
-                step_correct += (logits.argmax(dim=-1) == yb).sum().item()
-                step_tokens += yb.numel()
+                step_correct += int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
+                step_tokens += int(mask.sum().item())
             micro_done += 1
         if micro_done == 0:
             break
