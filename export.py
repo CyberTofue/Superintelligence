@@ -1,27 +1,13 @@
-import importlib.util
 import json
 import os
 import torch
 from checkpoints import FORMAT, TOKENIZER_NAME, stage_complete, stage_paths
 
-_HF_MODEL_PY = """import importlib.util
-import os
-import torch
+_WRAPPER_PY = """import torch
 import torch.nn.functional as F
+from types import SimpleNamespace
 from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-
-def _load_local_module(name: str, filename: str):
-    key = f"_reasoning_lm_{name}"
-    path = os.path.join(_HERE, filename)
-    spec = importlib.util.spec_from_file_location(key, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load {filename} from {_HERE}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 class ReasoningLMConfig(PretrainedConfig):
     model_type = "reasoning_lm"
@@ -62,9 +48,7 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
 
     def __init__(self, config):
         super().__init__(config)
-        Model = _load_local_module("model", "model.py").Model
-        Config = _load_local_module("config", "config.py").Config
-        cfg = Config(
+        cfg = SimpleNamespace(
             vocab_size=config.vocab_size,
             d_model=config.hidden_size,
             n_layers=config.num_hidden_layers,
@@ -78,6 +62,7 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             logit_softcap=config.final_logit_softcapping,
             tie_embeddings=bool(getattr(config, "tie_word_embeddings", True)),
             qk_norm=bool(getattr(config, "qk_norm", True)),
+            dropout=0.0,
         )
         self.inner = Model(cfg)
         self.post_init()
@@ -167,9 +152,14 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         torch.save(hf_state, bin_path)
         if os.path.exists(safe_path):
             os.remove(safe_path)
-    with open(os.path.join(output_dir, "modeling_reasoning_lm.py"), "w", encoding="utf-8") as f:
-        f.write(_HF_MODEL_PY)
     here = os.path.dirname(os.path.abspath(__file__))
+    model_src_path = os.path.join(here, "model.py")
+    if not os.path.exists(model_src_path):
+        raise FileNotFoundError(f"Required source file missing for export: {model_src_path}")
+    with open(model_src_path, "r", encoding="utf-8") as rf:
+        model_src = rf.read()
+    with open(os.path.join(output_dir, "modeling_reasoning_lm.py"), "w", encoding="utf-8") as f:
+        f.write(model_src.rstrip() + "\n\n" + _WRAPPER_PY)
     for fname in ("model.py", "config.py"):
         src = os.path.join(here, fname)
         dst = os.path.join(output_dir, fname)

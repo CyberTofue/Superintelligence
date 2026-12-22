@@ -223,6 +223,9 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
+    if start_step >= total_steps:
+        save_status(cfg, "pretrain", complete=True, step=start_step, metric_name=metric_name, latest_metric=latest_metric, best_metric=best_metric)
+        return model
     start = time.time()
     model.train()
     for step in range(start_step + 1, total_steps + 1):

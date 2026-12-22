@@ -40,7 +40,7 @@ class Config:
     sample_tokens: int = 64
     sample_prompt: str = "The"
 
-    save_interval: int = 0
+    save_interval: int = 500
     reset_optimizer_at_phase: bool = False
     ckpt_dir: str = "checkpoints"
     export_dir: str = "exports"
@@ -51,7 +51,7 @@ class Config:
     sft_lr: float = 1e-4
     sft_min_lr: float = 1e-5
     sft_warmup_steps: int = 20
-    sft_save_interval: int = 0
+    sft_save_interval: int = 50
     sft_output: str = "checkpoints/sft/latest.pt"
 
     grpo_steps: int = 100
@@ -68,7 +68,7 @@ class Config:
     grpo_math_weight: float = 0.25
     grpo_openmath_weight: float = 0.15
     grpo_arc_weight: float = 0.2
-    grpo_save_interval: int = 0
+    grpo_save_interval: int = 10
     grpo_output: str = "checkpoints/grpo/latest.pt"
 
     seed: int = 1337

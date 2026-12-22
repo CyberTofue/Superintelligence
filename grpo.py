@@ -42,7 +42,9 @@ def _normalize_answer(value: str | None) -> str | None:
     if s.startswith("\\[") and s.endswith("\\]"):
         s = s[2:-2].strip()
     s = s.rstrip(".")
-    numeric = s.replace(",", "").strip()
+    numeric = s.strip()
+    if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", numeric):
+        numeric = numeric.replace(",", "")
     try:
         return f"{float(numeric):.10g}"
     except ValueError:
@@ -50,7 +52,9 @@ def _normalize_answer(value: str | None) -> str | None:
     s = re.sub(r"\s+", "", s).lower()
     frac = re.fullmatch(r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
     if frac:
-        return f"{float(frac.group(1)) / float(frac.group(2)):.10g}"
+        den = float(frac.group(2))
+        if den != 0:
+            return f"{float(frac.group(1)) / den:.10g}"
     return s
 
 def extract_answer(text: str) -> str | None:
@@ -85,7 +89,7 @@ def _math_prompts(cfg: Config):
                 continue
             ans = extract_answer(ex["solution"])
             if ans is not None:
-                yield ex["problem"], ans
+                yield f"{ex['problem']}\n\nPut your final answer inside \\boxed{{}}.", ans
 
 def _openmath_prompts(cfg: Config):
     ds = load_dataset("nvidia/OpenMathReasoning", split="cot", streaming=True)
@@ -94,7 +98,7 @@ def _openmath_prompts(cfg: Config):
         problem = ex.get("problem")
         ans = _normalize_answer(ex.get("expected_answer"))
         if problem and ans is not None:
-            yield problem, ans
+            yield f"{problem}\n\nPut your final answer inside \\boxed{{}}.", ans
 
 def _arc_prompts(cfg: Config):
     streams = {}
@@ -116,7 +120,7 @@ def _arc_prompts(cfg: Config):
             if ans is None or not texts:
                 continue
             options = "\n".join(f"{label}. {text}" for label, text in zip(labels, texts))
-            prompt = f"{ex['question']}\n{options}\nAnswer with the letter of the correct choice."
+            prompt = f"{ex['question']}\n{options}\nPut the final answer letter inside \\boxed{{}}."
             yield prompt, ans
 
 def _prompt_stream(cfg: Config):
@@ -150,8 +154,10 @@ def _sample_completion(model: Model, tok, prompt_ids: list[int], max_new_tokens:
     x = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     ids = []
     temp = max(temperature, 1e-6)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     for _ in range(max(1, max_new_tokens)):
-        logits = model(x[:, -model.cfg.max_seq_len:])[:, -1, :].float() / temp
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits = model(x[:, -model.cfg.max_seq_len:])[:, -1, :].float() / temp
         probs = torch.softmax(logits, dim=-1)
         next_id = torch.multinomial(probs, num_samples=1)
         token = int(next_id.item())
@@ -183,13 +189,15 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     was_training = model.training
     model.eval()
     max_new = max(1, min(cfg.grpo_max_new_tokens, cfg.max_seq_len - len(prompt_ids)))
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     rollouts = []
     for _ in range(cfg.grpo_group_size):
         comp_ids = _sample_completion(model, tok, prompt_ids, max_new, cfg.grpo_temperature, device)
         if not comp_ids:
             continue
-        old_logp = _completion_logprobs(model, prompt_ids, comp_ids, device)
-        ref_logp = _completion_logprobs(ref_model, prompt_ids, comp_ids, device)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            old_logp = _completion_logprobs(model, prompt_ids, comp_ids, device)
+            ref_logp = _completion_logprobs(ref_model, prompt_ids, comp_ids, device)
         if old_logp.numel() == 0 or ref_logp.numel() == 0:
             continue
         pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
@@ -245,6 +253,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         p.requires_grad_(False)
     total_steps = max(1, cfg.grpo_steps)
     if start_step >= total_steps:
+        status = read_status(cfg, "grpo")
+        save_status(cfg, "grpo", complete=True, step=start_step, metric_name=status.get("metric_name", "reward"), latest_metric=status.get("latest_metric"), best_metric=status.get("best_metric"))
         return model
     warmup_steps = min(cfg.grpo_warmup_steps, total_steps)
     min_ratio = cfg.grpo_min_lr / cfg.grpo_lr if cfg.grpo_lr > 0 else 1.0

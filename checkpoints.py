@@ -19,7 +19,7 @@ def stage_paths(cfg, stage: str) -> tuple[str, str, str]:
 
 def stage_handoff_path(cfg, stage: str) -> str:
     latest, best, _ = stage_paths(cfg, stage)
-    return best if os.path.exists(best) else latest
+    return latest if os.path.exists(latest) else best
 
 
 def build_payload(cfg, stage: str, step: int, model, *, complete: bool = False, metrics: dict | None = None, **extra) -> dict:
@@ -81,8 +81,6 @@ def save_status(cfg, stage: str, *, complete: bool, step: int, metric_name: str 
 
 def stage_complete(cfg, stage: str) -> bool:
     latest, _, status_path = stage_paths(cfg, stage)
-    if not os.path.exists(latest):
+    if not os.path.exists(latest) or not os.path.exists(status_path):
         return False
-    if os.path.exists(status_path):
-        return bool(read_status(cfg, stage).get("complete"))
-    return True
+    return bool(read_status(cfg, stage).get("complete"))

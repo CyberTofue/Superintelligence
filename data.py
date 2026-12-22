@@ -37,7 +37,7 @@ SOURCES: dict[str, Source] = {
     "pes2o": Source("pes2o", "allenai/dolmino-mix-1124", "pes2o", "train", ("text",)),
     "algebraic": Source("algebraic", "typeof/algebraic-stack", None, "train", ("text",), columns=("text",)),
     "finemath": Source("finemath", "HuggingFaceTB/finemath", "finemath-3plus", "train", ("text",)),
-    "natural_reasoning": Source("natural_reasoning", "facebook/natural_reasoning", None, "train", ("question", "answer")),
+    "natural_reasoning": Source("natural_reasoning", "facebook/natural_reasoning", None, "train", ("question", "reference_answer", "responses")),
     "cosmopedia": Source("cosmopedia", "HuggingFaceTB/cosmopedia", "web_samples_v2", "train", ("text",)),
     "nemotron_math": Source("nemotron_math", "nvidia/Llama-Nemotron-Post-Training-Dataset", "SFT", "math", ("input", "output")),
     "nemotron_code": Source("nemotron_code", "nvidia/Llama-Nemotron-Post-Training-Dataset", "SFT", "code", ("input", "output")),
@@ -72,14 +72,28 @@ PHASE_2: dict[str, float] = {
     "nemotron_science": 0.0003,
 }
 
+def _as_text(value) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "\n".join(part for item in value if (part := _as_text(item)))
+    if isinstance(value, dict):
+        for key in ("content", "response", "text", "value", "answer", "question"):
+            if key in value:
+                text = _as_text(value[key])
+                if text:
+                    return text
+        return "\n".join(part for item in value.values() if (part := _as_text(item)))
+    return ""
+
 def _extract(example: dict, keys: tuple[str, ...]) -> str:
     parts = []
     for key in keys:
-        value = example.get(key)
-        if isinstance(value, str) and value.strip():
-            parts.append(value)
+        text = _as_text(example.get(key))
+        if text:
+            parts.append(text)
     if not parts:
-        parts = [v for v in example.values() if isinstance(v, str) and len(v) > 64]
+        parts = [text for value in example.values() if len(text := _as_text(value)) > 64]
     return "\n".join(parts)[:100_000]
 
 def _stream(source: Source, *, seed: int = 0, buffer_size: int = 1000) -> Iterator[str]:
@@ -151,7 +165,9 @@ def _weighted(
             while replay[name]:
                 replay[name] -= 1
                 next(iterators[name])
+                failures[name] = 0
             doc = next(iterators[name])
+            failures[name] = 0
         except StopIteration:
             alive.discard(name)
         except Exception as exc:

@@ -107,6 +107,9 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     latest_path, best_path, _ = stage_paths(cfg, "sft")
     status = read_status(cfg, "sft")
     best_loss = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
+    if start_step >= total_steps:
+        save_status(cfg, "sft", complete=True, step=start_step, metric_name="train_loss", latest_metric=status.get("latest_metric"), best_metric=best_loss)
+        return model
     loader = iter(_sft_batches(cfg, tok))
     for _ in range(start_step * cfg.grad_accum_steps):
         try:
