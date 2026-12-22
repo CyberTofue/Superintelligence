@@ -1,4 +1,5 @@
 import os
+import random
 import re
 import time
 import torch
@@ -9,33 +10,135 @@ from config import Config
 from model import Model
 from train import _lr_multiplier, load_model_checkpoint
 
-def _normalize_number(value: str | None) -> str | None:
-    if value is None:
-        return None
-    s = value.strip().replace(",", "").replace("$", "").strip()
-    if not s:
-        return None
-    try:
-        return f"{float(s):.10g}"
-    except ValueError:
-        return s.lower()
+MATH_CONFIGS = ("algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory", "prealgebra", "precalculus")
 
-def extract_answer(text: str) -> str | None:
-    boxed = re.findall(r"\\boxed\{([^{}]+)\}", text)
-    if boxed:
-        return _normalize_number(boxed[-1])
-    hashes = re.findall(r"####\s*([^\n]+)", text)
-    if hashes:
-        return _normalize_number(hashes[-1])
+def _extract_boxed(text: str) -> str | None:
+    idx = text.rfind("\\boxed{")
+    while idx != -1:
+        start = idx + len("\\boxed{")
+        depth = 0
+        for j in range(start, len(text)):
+            ch = text[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 0:
+                    return text[start:j]
+                depth -= 1
+        idx = text.rfind("\\boxed{", 0, idx)
     return None
 
-def _prompt_stream(cfg: Config):
+def _normalize_answer(value: str | None) -> str | None:
+    if value is None:
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("\\,", "").replace("\\!", "").replace("\\;", "")
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac").replace("$", "")
+    if s.startswith("\\(") and s.endswith("\\)"):
+        s = s[2:-2].strip()
+    if s.startswith("\\[") and s.endswith("\\]"):
+        s = s[2:-2].strip()
+    s = s.rstrip(".")
+    numeric = s.replace(",", "").strip()
+    try:
+        return f"{float(numeric):.10g}"
+    except ValueError:
+        pass
+    s = re.sub(r"\s+", "", s).lower()
+    frac = re.fullmatch(r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
+    if frac:
+        return f"{float(frac.group(1)) / float(frac.group(2)):.10g}"
+    return s
+
+def extract_answer(text: str) -> str | None:
+    boxed = _extract_boxed(text)
+    if boxed is not None:
+        return _normalize_answer(boxed)
+    hashes = re.findall(r"####\s*([^\n]+)", text)
+    if hashes:
+        return _normalize_answer(hashes[-1])
+    return None
+
+def _gsm8k_prompts(cfg: Config):
     ds = load_dataset("openai/gsm8k", name="main", split="train", streaming=True)
     ds = ds.shuffle(seed=cfg.seed, buffer_size=1000, max_buffer_input_shards=1)
     for ex in ds:
         ans = extract_answer(ex["answer"])
         if ans is not None:
             yield ex["question"], ans
+
+def _math_prompts(cfg: Config):
+    streams = {}
+    for i, name in enumerate(MATH_CONFIGS):
+        ds = load_dataset("EleutherAI/hendrycks_math", name=name, split="train", streaming=True)
+        streams[name] = iter(ds.shuffle(seed=cfg.seed + i, buffer_size=500, max_buffer_input_shards=1))
+    alive = set(streams)
+    while alive:
+        for name in sorted(alive):
+            try:
+                ex = next(streams[name])
+            except StopIteration:
+                alive.discard(name)
+                continue
+            ans = extract_answer(ex["solution"])
+            if ans is not None:
+                yield ex["problem"], ans
+
+def _openmath_prompts(cfg: Config):
+    ds = load_dataset("nvidia/OpenMathReasoning", split="cot", streaming=True)
+    ds = ds.shuffle(seed=cfg.seed, buffer_size=256, max_buffer_input_shards=1)
+    for ex in ds:
+        problem = ex.get("problem")
+        ans = _normalize_answer(ex.get("expected_answer"))
+        if problem and ans is not None:
+            yield problem, ans
+
+def _arc_prompts(cfg: Config):
+    streams = {}
+    for i, name in enumerate(("ARC-Challenge", "ARC-Easy")):
+        ds = load_dataset("allenai/ai2_arc", name=name, split="train", streaming=True)
+        streams[name] = iter(ds.shuffle(seed=cfg.seed + i, buffer_size=1000, max_buffer_input_shards=1))
+    alive = set(streams)
+    while alive:
+        for name in sorted(alive):
+            try:
+                ex = next(streams[name])
+            except StopIteration:
+                alive.discard(name)
+                continue
+            ans = _normalize_answer(ex.get("answerKey"))
+            choices = ex.get("choices") or {}
+            texts = choices.get("text") or []
+            labels = choices.get("label") or []
+            if ans is None or not texts:
+                continue
+            options = "\n".join(f"{label}. {text}" for label, text in zip(labels, texts))
+            prompt = f"{ex['question']}\n{options}\nAnswer with the letter of the correct choice."
+            yield prompt, ans
+
+def _prompt_stream(cfg: Config):
+    sources = [
+        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.4), iter(_gsm8k_prompts(cfg))),
+        ("math", getattr(cfg, "grpo_math_weight", 0.25), iter(_math_prompts(cfg))),
+        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.15), iter(_openmath_prompts(cfg))),
+        ("arc", getattr(cfg, "grpo_arc_weight", 0.2), iter(_arc_prompts(cfg))),
+    ]
+    sources = [s for s in sources if s[1] > 0]
+    rng = random.Random(cfg.seed)
+    alive = list(range(len(sources)))
+    while alive:
+        weights = [sources[i][1] for i in alive]
+        idx = rng.choices(alive, weights=weights, k=1)[0]
+        try:
+            yield next(sources[idx][2])
+        except StopIteration:
+            alive.remove(idx)
+        except Exception as exc:
+            print(f"[grpo] prompt source dropped: {sources[idx][0]} ({type(exc).__name__}: {exc})")
+            alive.remove(idx)
 
 def _sync_tied_embeddings(model: Model) -> None:
     if hasattr(model, "lm_head") and hasattr(model, "tok_emb"):

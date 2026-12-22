@@ -64,6 +64,10 @@ class Config:
     grpo_clip_eps: float = 0.2
     grpo_max_new_tokens: int = 128
     grpo_temperature: float = 0.8
+    grpo_gsm8k_weight: float = 0.4
+    grpo_math_weight: float = 0.25
+    grpo_openmath_weight: float = 0.15
+    grpo_arc_weight: float = 0.2
     grpo_save_interval: int = 0
     grpo_output: str = "checkpoints/grpo/latest.pt"
 

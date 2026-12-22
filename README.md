@@ -19,7 +19,7 @@ The project implements a complete three-stage reasoning-model pipeline:
 
 1. **Pretraining**: 20B-token two-phase curriculum with 10B general tokens followed by 10B reasoning-heavy tokens, streamed from 14 open datasets with weighted sampling, shuffling, retries, and deduplication.
 2. **Supervised Fine-Tuning (SFT)**: GSM8K instruction tuning using the Phi-3 chat template with prompt-token loss masking.
-3. **Reasoning RL (GRPO)**: GSM8K post-training with verifiable rewards (`\boxed{...}`, `####`, numeric normalization), group-normalized advantages, clipped policy updates, and reference-model KL regularization.
+3. **Reasoning RL (GRPO)**: post-training on a weighted mixture of GSM8K, Hendrycks MATH (7 subjects), OpenMathReasoning, and ARC (science QA) with verifiable rewards (`\boxed{...}`, `####`, numeric and LaTeX normalization), group-normalized advantages, clipped policy updates, and reference-model KL regularization.
 
 `main.py` orchestrates the full process automatically: it detects the latest completed stage from checkpoints, starts the next stage, and resumes interrupted stages from their latest checkpoint.
 
