@@ -5,12 +5,22 @@ import time
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_paths
+from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
+from data import _shuffle_stream
 from model import Model
-from train import _lr_multiplier, load_model_checkpoint
+from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
-MATH_CONFIGS = ("algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory", "prealgebra", "precalculus")
+MATH_CONFIGS = (
+    "algebra",
+    "counting_and_probability",
+    "geometry",
+    "intermediate_algebra",
+    "number_theory",
+    "prealgebra",
+    "precalculus",
+)
+
 
 def _extract_boxed(text: str) -> str | None:
     idx = text.rfind("\\boxed{")
@@ -28,12 +38,22 @@ def _extract_boxed(text: str) -> str | None:
         idx = text.rfind("\\boxed{", 0, idx)
     return None
 
+
+def _format_float(val: float) -> str:
+    if val == 0.0:
+        val = 0.0
+    return f"{val:.10g}"
+
+
 def _normalize_answer(value: str | None) -> str | None:
     if value is None:
         return None
     s = value.strip()
     if not s:
         return None
+    for wrapper in ("\\text{", "\\mathrm{", "\\textbf{", "\\mathbf{"):
+        while s.startswith(wrapper) and s.endswith("}"):
+            s = s[len(wrapper) : -1].strip()
     s = s.replace("\\left", "").replace("\\right", "")
     s = s.replace("\\,", "").replace("\\!", "").replace("\\;", "")
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac").replace("$", "")
@@ -46,16 +66,23 @@ def _normalize_answer(value: str | None) -> str | None:
     if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", numeric):
         numeric = numeric.replace(",", "")
     try:
-        return f"{float(numeric):.10g}"
+        return _format_float(float(numeric))
     except ValueError:
         pass
     s = re.sub(r"\s+", "", s).lower()
-    frac = re.fullmatch(r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
+    frac = re.fullmatch(r"(-?)\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
     if frac:
-        den = float(frac.group(2))
-        if den != 0:
-            return f"{float(frac.group(1)) / den:.10g}"
+        sign = -1.0 if frac.group(1) == "-" else 1.0
+        den = float(frac.group(3))
+        if den != 0.0:
+            return _format_float(sign * float(frac.group(2)) / den)
+    simple_frac = re.fullmatch(r"(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)", s)
+    if simple_frac:
+        den = float(simple_frac.group(2))
+        if den != 0.0:
+            return _format_float(float(simple_frac.group(1)) / den)
     return s
+
 
 def extract_answer(text: str) -> str | None:
     boxed = _extract_boxed(text)
@@ -66,19 +93,21 @@ def extract_answer(text: str) -> str | None:
         return _normalize_answer(hashes[-1])
     return None
 
-def _gsm8k_prompts(cfg: Config):
+
+def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
     ds = load_dataset("openai/gsm8k", name="main", split="train", streaming=True)
-    ds = ds.shuffle(seed=cfg.seed, buffer_size=1000, max_buffer_input_shards=1)
+    ds = _shuffle_stream(ds, seed=cfg.seed + seed_offset, buffer_size=1000)
     for ex in ds:
         ans = extract_answer(ex["answer"])
         if ans is not None:
             yield ex["question"], ans
 
-def _math_prompts(cfg: Config):
+
+def _math_prompts(cfg: Config, seed_offset: int = 0):
     streams = {}
     for i, name in enumerate(MATH_CONFIGS):
         ds = load_dataset("EleutherAI/hendrycks_math", name=name, split="train", streaming=True)
-        streams[name] = iter(ds.shuffle(seed=cfg.seed + i, buffer_size=500, max_buffer_input_shards=1))
+        streams[name] = iter(_shuffle_stream(ds, seed=cfg.seed + seed_offset + i, buffer_size=500))
     alive = set(streams)
     while alive:
         for name in sorted(alive):
@@ -91,20 +120,22 @@ def _math_prompts(cfg: Config):
             if ans is not None:
                 yield f"{ex['problem']}\n\nPut your final answer inside \\boxed{{}}.", ans
 
-def _openmath_prompts(cfg: Config):
+
+def _openmath_prompts(cfg: Config, seed_offset: int = 0):
     ds = load_dataset("nvidia/OpenMathReasoning", split="cot", streaming=True)
-    ds = ds.shuffle(seed=cfg.seed, buffer_size=256, max_buffer_input_shards=1)
+    ds = _shuffle_stream(ds, seed=cfg.seed + seed_offset, buffer_size=256)
     for ex in ds:
         problem = ex.get("problem")
         ans = _normalize_answer(ex.get("expected_answer"))
         if problem and ans is not None:
             yield f"{problem}\n\nPut your final answer inside \\boxed{{}}.", ans
 
-def _arc_prompts(cfg: Config):
+
+def _arc_prompts(cfg: Config, seed_offset: int = 0):
     streams = {}
     for i, name in enumerate(("ARC-Challenge", "ARC-Easy")):
         ds = load_dataset("allenai/ai2_arc", name=name, split="train", streaming=True)
-        streams[name] = iter(ds.shuffle(seed=cfg.seed + i, buffer_size=1000, max_buffer_input_shards=1))
+        streams[name] = iter(_shuffle_stream(ds, seed=cfg.seed + seed_offset + i, buffer_size=1000))
     alive = set(streams)
     while alive:
         for name in sorted(alive):
@@ -123,15 +154,16 @@ def _arc_prompts(cfg: Config):
             prompt = f"{ex['question']}\n{options}\nPut the final answer letter inside \\boxed{{}}."
             yield prompt, ans
 
-def _prompt_stream(cfg: Config):
+
+def _prompt_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.4), iter(_gsm8k_prompts(cfg))),
-        ("math", getattr(cfg, "grpo_math_weight", 0.25), iter(_math_prompts(cfg))),
-        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.15), iter(_openmath_prompts(cfg))),
-        ("arc", getattr(cfg, "grpo_arc_weight", 0.2), iter(_arc_prompts(cfg))),
+        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.4), iter(_gsm8k_prompts(cfg, seed_offset))),
+        ("math", getattr(cfg, "grpo_math_weight", 0.25), iter(_math_prompts(cfg, seed_offset))),
+        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.15), iter(_openmath_prompts(cfg, seed_offset))),
+        ("arc", getattr(cfg, "grpo_arc_weight", 0.2), iter(_arc_prompts(cfg, seed_offset))),
     ]
     sources = [s for s in sources if s[1] > 0]
-    rng = random.Random(cfg.seed)
+    rng = random.Random(cfg.seed + seed_offset)
     alive = list(range(len(sources)))
     while alive:
         weights = [sources[i][1] for i in alive]
@@ -144,28 +176,54 @@ def _prompt_stream(cfg: Config):
             print(f"[grpo] prompt source dropped: {sources[idx][0]} ({type(exc).__name__}: {exc})")
             alive.remove(idx)
 
+
 def _sync_tied_embeddings(model: Model) -> None:
-    if hasattr(model, "lm_head") and hasattr(model, "tok_emb"):
+    if getattr(model.cfg, "tie_embeddings", True) and hasattr(model, "lm_head") and hasattr(model, "tok_emb"):
         if model.lm_head.weight.data_ptr() != model.tok_emb.weight.data_ptr():
             model.lm_head.weight = model.tok_emb.weight
 
+
 @torch.no_grad()
 def _sample_completion(model: Model, tok, prompt_ids: list[int], max_new_tokens: int, temperature: float, device: torch.device) -> list[int]:
-    x = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-    ids = []
-    temp = max(temperature, 1e-6)
+    return _sample_group(model, tok, prompt_ids, 1, max_new_tokens, temperature, device)[0]
+
+
+@torch.no_grad()
+def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max_new_tokens: int, temperature: float, device: torch.device) -> list[list[int]]:
+    G = max(1, group_size)
+    if not prompt_ids:
+        return [[] for _ in range(G)]
+    max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    for _ in range(max(1, max_new_tokens)):
+    eos = tok.eos_token_id
+    x = torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(G, -1).contiguous()
+    completions: list[list[int]] = [[] for _ in range(G)]
+    finished = [False] * G
+    past_kv = None
+    for _ in range(max_new):
+        step_in = x if past_kv is None else x[:, -1:]
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            logits = model(x[:, -model.cfg.max_seq_len:])[:, -1, :].float() / temp
-        probs = torch.softmax(logits, dim=-1)
-        next_id = torch.multinomial(probs, num_samples=1)
-        token = int(next_id.item())
-        ids.append(token)
-        if tok.eos_token_id is not None and token == tok.eos_token_id:
+            logits, past_kv = model(step_in, past_key_values=past_kv, use_cache=True)
+        next_logits = logits[:, -1, :].float()
+        if temperature <= 0.0:
+            next_ids = next_logits.argmax(dim=-1, keepdim=True)
+        else:
+            probs = torch.softmax(next_logits / temperature, dim=-1)
+            next_ids = torch.multinomial(probs, num_samples=1)
+        tokens = next_ids.squeeze(-1).tolist()
+        all_done = True
+        for i, token in enumerate(tokens):
+            if not finished[i]:
+                completions[i].append(int(token))
+                if eos is not None and token == eos:
+                    finished[i] = True
+            if not finished[i]:
+                all_done = False
+        if all_done:
             break
-        x = torch.cat((x, next_id), dim=1)
-    return ids
+        x = next_ids
+    return completions
+
 
 def _completion_logprobs(model: Model, prompt_ids: list[int], comp_ids: list[int], device: torch.device) -> torch.Tensor:
     seq = (prompt_ids + comp_ids)[: model.cfg.max_seq_len]
@@ -180,9 +238,11 @@ def _completion_logprobs(model: Model, prompt_ids: list[int], comp_ids: list[int
     targets = torch.tensor(comp_ids[:comp_len], dtype=torch.long, device=device).unsqueeze(-1)
     return log_probs.gather(-1, targets).squeeze(-1)
 
+
 def _kl_k3(new_logp: torch.Tensor, ref_logp: torch.Tensor) -> torch.Tensor:
     log_ratio = (ref_logp - new_logp).clamp(min=-20.0, max=20.0)
     return (torch.exp(log_ratio) - 1.0 - log_ratio).clamp(min=0.0)
+
 
 @torch.no_grad()
 def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[int], answer: str, cfg: Config, device: torch.device):
@@ -190,9 +250,9 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     model.eval()
     max_new = max(1, min(cfg.grpo_max_new_tokens, cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    completions = _sample_group(model, tok, prompt_ids, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device)
     rollouts = []
-    for _ in range(cfg.grpo_group_size):
-        comp_ids = _sample_completion(model, tok, prompt_ids, max_new, cfg.grpo_temperature, device)
+    for comp_ids in completions:
         if not comp_ids:
             continue
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
@@ -207,6 +267,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
         model.train()
     return rollouts
 
+
 def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model, optimizer: torch.optim.Optimizer, cfg: Config, *, complete: bool = False, metrics: dict | None = None) -> None:
     payload = build_payload(
         cfg, "grpo", step, model, complete=complete, metrics=metrics,
@@ -217,21 +278,23 @@ def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model, o
     )
     save_payload(path, payload)
 
+
 def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint: str | None = None) -> Model:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
     model = Model(cfg).to(device)
     ref_model = Model(cfg).to(device)
     start_step = 0
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.grpo_lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0)
-    ckpt_payload = None
+    optimizer = build_adamw(model, lr=cfg.grpo_lr, weight_decay=0.0)
     if checkpoint and os.path.exists(checkpoint):
         ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False)
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
-            model.load_state_dict(ckpt_payload["model"])
+            model.load_state_dict(_strip_compile_prefix(ckpt_payload["model"]))
             if "ref_model" in ckpt_payload:
-                ref_model.load_state_dict(ckpt_payload["ref_model"])
+                ref_model.load_state_dict(_strip_compile_prefix(ckpt_payload["ref_model"]))
             else:
                 ref_model.load_state_dict(model.state_dict())
             if "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
@@ -258,15 +321,13 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         return model
     warmup_steps = min(cfg.grpo_warmup_steps, total_steps)
     min_ratio = cfg.grpo_min_lr / cfg.grpo_lr if cfg.grpo_lr > 0 else 1.0
+    clip_eps_low = cfg.grpo_clip_eps
+    clip_eps_high = getattr(cfg, "grpo_clip_eps_high", cfg.grpo_clip_eps)
+    max_resample_factor = max(1, getattr(cfg, "grpo_max_resample_factor", 4))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    prompt_iter = iter(_prompt_stream(cfg))
-    for _ in range(start_step * cfg.grpo_prompts_per_step):
-        try:
-            next(prompt_iter)
-        except StopIteration:
-            prompt_iter = iter(_prompt_stream(cfg))
-            next(prompt_iter)
-    max_prompt = max(1, cfg.max_seq_len - cfg.grpo_max_new_tokens)
+    stream_epoch = start_step
+    prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
+    max_prompt = max(1, cfg.max_seq_len - min(cfg.grpo_max_new_tokens, cfg.max_seq_len - 1))
     save_interval = getattr(cfg, "grpo_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "grpo")
     status = read_status(cfg, "grpo")
@@ -284,14 +345,20 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         reward_sum = 0.0
         reward_count = 0
         loss_sum = 0.0
-        loss_count = 0
         active_groups = []
-        for _ in range(cfg.grpo_prompts_per_step):
+        max_attempts = cfg.grpo_prompts_per_step * max_resample_factor
+        for _ in range(max_attempts):
+            if len(active_groups) >= cfg.grpo_prompts_per_step:
+                break
             try:
                 question, answer = next(prompt_iter)
             except StopIteration:
-                prompt_iter = iter(_prompt_stream(cfg))
-                question, answer = next(prompt_iter)
+                stream_epoch += 1
+                prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
+                try:
+                    question, answer = next(prompt_iter)
+                except StopIteration as exc:
+                    raise RuntimeError("No GRPO prompt sources available") from exc
             prompt_text = tok.apply_chat_template(
                 [{"role": "user", "content": question}], tokenize=False, add_generation_prompt=True
             )
@@ -309,8 +376,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                 continue
             advantages = ((rewards - rewards.mean()) / (std + 1e-8)).tolist()
             active_groups.append((prompt_ids, rollouts, advantages))
-        total_rollouts = sum(len(r) for _, r, _ in active_groups)
-        if total_rollouts > 0:
+        total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _ in rollouts)
+        if total_tokens > 0:
             for prompt_ids, rollouts, advantages in active_groups:
                 for (comp_ids, old_logp, ref_logp, _), adv in zip(rollouts, advantages):
                     adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
@@ -319,26 +386,26 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                         if new_logp.numel() == 0:
                             continue
                         ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
-                        pg_loss = -torch.min(
+                        pg_tok = -torch.min(
                             ratio * adv_t,
-                            torch.clamp(ratio, 1.0 - cfg.grpo_clip_eps, 1.0 + cfg.grpo_clip_eps) * adv_t,
-                        ).mean()
-                        kl = _kl_k3(new_logp, ref_logp).mean()
-                        loss = pg_loss + cfg.grpo_kl_coef * kl
-                    (loss / total_rollouts).backward()
-                    loss_sum += float(loss.item())
-                    loss_count += 1
+                            torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
+                        )
+                        kl_tok = _kl_k3(new_logp, ref_logp)
+                        tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
+                    (tok_loss_sum / total_tokens).backward()
+                    loss_sum += float(tok_loss_sum.item())
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
         last_completed = step
         avg_reward = reward_sum / max(1, reward_count)
-        avg_loss = loss_sum / max(1, loss_count)
+        avg_loss = loss_sum / max(1, total_tokens)
         metrics = {"reward": avg_reward, "loss": avg_loss}
         if step == 1 or step % cfg.log_interval == 0 or step == total_steps:
             elapsed = max(time.time() - start, 1e-9)
             print(
                 f"grpo step {step}/{total_steps} | reward {avg_reward:.4f} | "
-                f"loss {avg_loss:.4f} | lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.1f}s"
+                f"loss {avg_loss:.4f} | groups {len(active_groups)}/{cfg.grpo_prompts_per_step} | "
+                f"lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.1f}s"
             )
             latest_reward = avg_reward
             if best_reward is None or avg_reward > best_reward:
@@ -360,10 +427,15 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         save_status(cfg, "grpo", complete=False, step=last_completed, metric_name="reward", latest_metric=latest_reward, best_metric=best_reward)
     return model
 
+
 if __name__ == "__main__":
     import sys
-    from checkpoints import stage_handoff_path
     from tokenizer import load_tokenizer
     cfg = Config()
-    checkpoint = sys.argv[1] if len(sys.argv) > 1 else (stage_handoff_path(cfg, "sft") if os.path.exists(cfg.sft_output) else cfg.resume_path)
-    train_grpo(cfg, load_tokenizer(), checkpoint=checkpoint)
+    if len(sys.argv) > 1:
+        checkpoint = sys.argv[1]
+    else:
+        latest_grpo, _, _ = stage_paths(cfg, "grpo")
+        handoff = stage_handoff_path(cfg, "sft")
+        checkpoint = latest_grpo if os.path.exists(latest_grpo) else (handoff if os.path.exists(handoff) else cfg.resume_path)
+    train_grpo(cfg, load_tokenizer(max_vocab=cfg.vocab_size), checkpoint=checkpoint)

@@ -4,19 +4,20 @@ A modern reasoning-focused language model and full training stack built from scr
 
 ## Architecture
 
-- 71.6M parameter decoder-only transformer
-- RMSNorm, SwiGLU, and tied embeddings
-- RoPE with theta 100k
-- Grouped-query attention with QK normalization
-- Hybrid sliding-window and global attention
-- Logit soft-capping
-- Muon and AdamW optimization with a WSD schedule
+- 72.8M parameter deep-and-thin decoder-only transformer (20 layers, d_model 512, 8Q/2KV GQA)
+- Sandwich RMSNorm (pre- and post-sublayer), SwiGLU, and tied embeddings
+- Dual-base RoPE (theta 10k local / 100k global)
+- Grouped-query attention with QK normalization and Value Residual connections
+- Hybrid sliding-window (1024) and global attention (every 4th layer, including final layer)
+- Native KV-cache support for fast generation and RL rollouts
+- Final logit soft-capping (30.0)
+- Moonlight-scaled Muon (with decoupled weight decay) + AdamW and a WSD schedule
 
 ## Training Pipeline
 
-1. **Pretraining**: streamed, weighted mixture of general and reasoning data.
+1. **Pretraining**: two-phase streamed, weighted mixture of general, math, code, and reasoning data with block-cached streaming and instant resume.
 2. **Supervised Fine-Tuning**: GSM8K instruction tuning with prompt loss masking.
-3. **Reasoning RL**: GRPO on math and science reasoning tasks with verifiable rewards.
+3. **Reasoning RL**: DAPO-enhanced GRPO (token-level loss, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts) on math and science reasoning tasks with verifiable rewards.
 
 ## Project Structure
 

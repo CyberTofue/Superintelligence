@@ -6,11 +6,14 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
+from data import _shuffle_stream
 from model import Model
-from train import _lr_multiplier, load_model_checkpoint
+from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
+
 
 def _clean_answer(answer: str) -> str:
     return re.sub(r"<<[^>]*>>", "", answer).strip()
+
 
 def format_sft_example(question: str, answer: str, tok, max_seq_len: int) -> tuple[list[int], list[int]]:
     prompt_text = tok.apply_chat_template(
@@ -32,14 +35,15 @@ def format_sft_example(question: str, answer: str, tok, max_seq_len: int) -> tup
     labels = ([-100] * prompt_len + full_ids[prompt_len:])[: len(full_ids)]
     return full_ids, labels
 
-def _sft_batches(cfg: Config, tok):
+
+def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
     epoch = 0
     while True:
         ds = load_dataset("openai/gsm8k", name="main", split="train", streaming=True)
-        ds = ds.shuffle(seed=cfg.seed + epoch, buffer_size=1000, max_buffer_input_shards=1)
+        ds = _shuffle_stream(ds, seed=cfg.seed + seed_offset + epoch, buffer_size=1000)
         epoch += 1
         buf_ids, buf_labels = [], []
         for ex in ds:
@@ -66,6 +70,7 @@ def _sft_batches(cfg: Config, tok):
                 yb[i, : len(seq_labels)] = torch.tensor(seq_labels, dtype=torch.long)
             yield xb, yb
 
+
 def save_sft_checkpoint(path: str, step: int, tokens_seen: int, model: Model, optimizer: torch.optim.Optimizer, cfg: Config, *, stage: str = "sft", complete: bool = False, metrics: dict | None = None) -> None:
     payload = build_payload(
         cfg, stage, step, model, complete=complete, metrics=metrics,
@@ -76,19 +81,22 @@ def save_sft_checkpoint(path: str, step: int, tokens_seen: int, model: Model, op
     )
     save_payload(path, payload)
 
+
 def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: str | None = None) -> Model:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
     model = Model(cfg).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.sft_lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=cfg.weight_decay
-    )
+    optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=cfg.weight_decay)
     start_step, tokens_seen = 0, 0
     if checkpoint and os.path.exists(checkpoint):
         ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
         if isinstance(ckpt, dict) and "model" in ckpt:
-            model.load_state_dict(ckpt["model"])
+            model.load_state_dict(_strip_compile_prefix(ckpt["model"]))
+            if getattr(model.cfg, "tie_embeddings", True):
+                model.lm_head.weight = model.tok_emb.weight
             if ckpt.get("stage") == "sft" and "optimizer" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer"])
                 start_step = int(ckpt.get("step", 0))
@@ -99,6 +107,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     torch.cuda.set_rng_state_all([s.cpu() for s in ckpt["rng_cuda"]])
         else:
             load_model_checkpoint(checkpoint, model, device)
+    start_tokens = tokens_seen
     total_steps = max(1, cfg.sft_steps)
     warmup_steps = min(cfg.sft_warmup_steps, total_steps)
     min_ratio = cfg.sft_min_lr / cfg.sft_lr if cfg.sft_lr > 0 else 1.0
@@ -110,13 +119,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     if start_step >= total_steps:
         save_status(cfg, "sft", complete=True, step=start_step, metric_name="train_loss", latest_metric=status.get("latest_metric"), best_metric=best_loss)
         return model
-    loader = iter(_sft_batches(cfg, tok))
-    for _ in range(start_step * cfg.grad_accum_steps):
-        try:
-            next(loader)
-        except StopIteration:
-            loader = iter(_sft_batches(cfg, tok))
-            next(loader)
+    loader = iter(_sft_batches(cfg, tok, seed_offset=start_step))
     model.train()
     start = time.time()
     for step in range(start_step + 1, total_steps + 1):
@@ -124,12 +127,15 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         for group in optimizer.param_groups:
             group["lr"] = cfg.sft_lr * mult
         optimizer.zero_grad(set_to_none=True)
-        step_loss = step_correct = step_tokens = micro_done = 0
+        step_loss = 0.0
+        step_correct = 0
+        step_tokens = 0
+        micro_done = 0
         for _ in range(cfg.grad_accum_steps):
             try:
                 xb, yb = next(loader)
             except StopIteration:
-                loader = iter(_sft_batches(cfg, tok))
+                loader = iter(_sft_batches(cfg, tok, seed_offset=step))
                 xb, yb = next(loader)
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
@@ -167,7 +173,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             print(
                 f"sft step {step}/{total_steps} | tokens {tokens_seen} | "
                 f"loss {avg_loss:.4f} | acc {avg_acc:.4f} | "
-                f"lr {optimizer.param_groups[0]['lr']:.2e} | {tokens_seen / elapsed:.0f} tok/s"
+                f"lr {optimizer.param_groups[0]['lr']:.2e} | {(tokens_seen - start_tokens) / elapsed:.0f} tok/s"
             )
             if best_loss is None or avg_loss < best_loss:
                 best_loss = avg_loss
@@ -183,9 +189,15 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             save_status(cfg, "sft", complete=True, step=step, metric_name="train_loss", latest_metric=avg_loss, best_metric=best_loss)
     return model
 
+
 if __name__ == "__main__":
     import sys
     from tokenizer import load_tokenizer
     cfg = Config()
-    checkpoint = sys.argv[1] if len(sys.argv) > 1 else (stage_handoff_path(cfg, "pretrain") if os.path.exists(cfg.pretrain_output) else cfg.resume_path)
-    train_sft(cfg, load_tokenizer(), checkpoint=checkpoint)
+    if len(sys.argv) > 1:
+        checkpoint = sys.argv[1]
+    else:
+        latest_sft, _, _ = stage_paths(cfg, "sft")
+        handoff = stage_handoff_path(cfg, "pretrain")
+        checkpoint = latest_sft if os.path.exists(latest_sft) else (handoff if os.path.exists(handoff) else cfg.resume_path)
+    train_sft(cfg, load_tokenizer(max_vocab=cfg.vocab_size), checkpoint=checkpoint)

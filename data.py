@@ -1,11 +1,12 @@
 from __future__ import annotations
 import itertools
+import os
 import random
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator
 import torch
-from datasets import load_dataset
+from datasets import load_dataset, load_dataset_builder
 from datasets.exceptions import DatasetNotFoundError
 from huggingface_hub.errors import (
     BadRequestError,
@@ -15,6 +16,7 @@ from huggingface_hub.errors import (
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
+
 
 @dataclass(frozen=True)
 class Source:
@@ -26,6 +28,7 @@ class Source:
     gated: bool = False
     builder: str | None = None
     columns: tuple[str, ...] | None = None
+
 
 SOURCES: dict[str, Source] = {
     "fineweb_edu": Source("fineweb_edu", "HuggingFaceFW/fineweb-edu", "sample-100BT", "train", ("text",)),
@@ -72,6 +75,7 @@ PHASE_2: dict[str, float] = {
     "nemotron_science": 0.0003,
 }
 
+
 def _as_text(value) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -86,6 +90,7 @@ def _as_text(value) -> str:
         return "\n".join(part for item in value.values() if (part := _as_text(item)))
     return ""
 
+
 def _extract(example: dict, keys: tuple[str, ...]) -> str:
     parts = []
     for key in keys:
@@ -96,18 +101,64 @@ def _extract(example: dict, keys: tuple[str, ...]) -> str:
         parts = [text for value in example.values() if len(text := _as_text(value)) > 64]
     return "\n".join(parts)[:100_000]
 
-def _stream(source: Source, *, seed: int = 0, buffer_size: int = 1000) -> Iterator[str]:
+
+_RESOLVED_FILES: dict[tuple[str, str], tuple[list[str], str]] = {}
+
+
+def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
+    meta_dir = os.path.join(data_dir, "metadata")
+    key = (source.name, os.path.abspath(meta_dir))
+    if key in _RESOLVED_FILES:
+        return _RESOLVED_FILES[key]
     if source.builder:
-        ds = load_dataset(source.builder, data_files={source.split: source.path}, split=source.split, streaming=True)
-    elif source.columns:
-        ds = load_dataset(source.path, name=source.config, split=source.split, streaming=True, columns=list(source.columns))
+        builder = load_dataset_builder(source.builder, data_files={source.split: source.path}, cache_dir=meta_dir)
     else:
-        ds = load_dataset(source.path, name=source.config, split=source.split, streaming=True)
-    ds = ds.shuffle(seed=seed, buffer_size=buffer_size, max_buffer_input_shards=1)
+        builder = load_dataset_builder(source.path, name=source.config, cache_dir=meta_dir)
+    files = builder.config.data_files
+    if isinstance(files, dict):
+        files = files.get(source.split)
+    files = list(files or [])
+    if not files:
+        raise ValueError(f"no data files found for {source.name}")
+    detected_builder = source.builder or getattr(builder, "name", None)
+    if detected_builder not in ("parquet", "json", "arrow", "csv", "text"):
+        detected_builder = "parquet" if files[0].split("?")[0].endswith(".parquet") else "json"
+    _RESOLVED_FILES[key] = (files, detected_builder)
+    return files, detected_builder
+
+
+def _shuffle_stream(ds, *, seed: int, buffer_size: int):
+    try:
+        return ds.shuffle(seed=seed, buffer_size=buffer_size, max_buffer_input_shards=1)
+    except TypeError:
+        return ds.shuffle(seed=seed, buffer_size=buffer_size)
+
+
+def _stream(source: Source, *, seed: int = 0, buffer_size: int = 1000, data_dir: str = "data") -> Iterator[str]:
+    files, builder = _source_files(source, data_dir)
+    cache_dir = os.path.join(data_dir, "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    wrapped = [
+        "blockcache://::" + path if path.startswith(("hf://", "http://", "https://")) else path
+        for path in files
+    ]
+    options = {"blockcache": {"cache_storage": cache_dir, "expiry_time": 0, "check_files": False}}
+    kwargs = {"columns": list(source.columns)} if source.columns else {}
+    ds = load_dataset(
+        builder,
+        data_files={source.split: wrapped},
+        split=source.split,
+        streaming=True,
+        storage_options=options,
+        cache_dir=os.path.join(data_dir, "metadata"),
+        **kwargs,
+    )
+    ds = _shuffle_stream(ds, seed=seed, buffer_size=buffer_size)
     for example in ds:
         text = _extract(example, source.text_keys)
         if text:
             yield text
+
 
 dropped_sources: dict[str, str] = {}
 
@@ -127,6 +178,7 @@ _PERMANENT_RUNTIME_MARKERS = (
     "unknown config",
 )
 
+
 def _is_transient(exc: BaseException) -> bool:
     if isinstance(exc, _PERMANENT_ERRORS):
         return False
@@ -140,20 +192,22 @@ def _is_transient(exc: BaseException) -> bool:
         return False
     return True
 
+
 def _weighted(
     weights: dict[str, float],
     *,
     seed: int,
     stream_fn: Callable[[str], Iterator[str]] | None = None,
+    data_dir: str = "data",
     max_retries: int = 5,
     base_delay: float = 1.0,
     max_delay: float = 30.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Iterator[tuple[str, str]]:
     if stream_fn is None:
-        stream_fn = lambda n: _stream(SOURCES[n], seed=seed)
+        stream_fn = lambda n: _stream(SOURCES[n], seed=seed, data_dir=data_dir)
     rng = random.Random(seed)
-    iterators = {name: iter(stream_fn(name)) for name in weights}
+    iterators: dict[str, Iterator[str] | None] = {name: None for name in weights}
     failures = {name: 0 for name in weights}
     yielded = {name: 0 for name in weights}
     replay = {name: 0 for name in weights}
@@ -162,10 +216,11 @@ def _weighted(
         live = sorted(alive)
         name = rng.choices(live, weights=[weights[n] for n in live], k=1)[0]
         try:
+            if iterators[name] is None:
+                iterators[name] = iter(stream_fn(name))
             while replay[name]:
                 replay[name] -= 1
                 next(iterators[name])
-                failures[name] = 0
             doc = next(iterators[name])
             failures[name] = 0
         except StopIteration:
@@ -177,7 +232,7 @@ def _weighted(
                 delay = min(base_delay * 2 ** (failures[name] - 1), max_delay)
                 print(f"[data] retry {failures[name]}/{max_retries} for {name} in {delay:.1f}s: {type(exc).__name__}: {exc}")
                 sleep_fn(delay)
-                iterators[name] = iter(stream_fn(name))
+                iterators[name] = None
                 replay[name] = yielded[name]
                 continue
             reason = "transient, retries exhausted" if transient else "permanent"
@@ -188,38 +243,65 @@ def _weighted(
             yielded[name] += 1
             yield name, doc
 
+
 def _pack(documents: Iterable[tuple[str, str]], tokenizer, seq_len: int, token_budget: int) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    if token_budget <= 0:
+        return
     buffer: list[int] = []
     produced = 0
     eos = tokenizer.eos_token_id
     for _, text in documents:
         buffer.extend(tokenizer(text, add_special_tokens=False).input_ids)
-        buffer.append(eos)
-        while len(buffer) >= seq_len + 1:
-            x = buffer[:seq_len]
-            y = buffer[1 : seq_len + 1]
+        if eos is not None:
+            buffer.append(eos)
+        offset = 0
+        limit = len(buffer)
+        while limit - offset >= seq_len + 1:
+            x = buffer[offset : offset + seq_len]
+            y = buffer[offset + 1 : offset + seq_len + 1]
             yield (torch.tensor(x, dtype=torch.long), torch.tensor(y, dtype=torch.long))
             produced += seq_len
-            buffer = buffer[seq_len:]
+            offset += seq_len
             if produced >= token_budget:
                 return
+        if offset:
+            buffer = buffer[offset:]
+
 
 class PhaseLoader(torch.utils.data.IterableDataset):
-    def __init__(self, cfg, tokenizer):
+    def __init__(self, cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0):
         self.cfg = cfg
         self.tokenizer = tokenizer
+        self.start_tokens = max(0, int(start_tokens))
+        self.seed_offset = int(seed_offset)
 
     def __iter__(self):
         half = self.cfg.total_tokens // 2
         dropped_sources.clear()
-        for idx, (phase, budget, seed_offset) in enumerate(((PHASE_1, half, 1), (PHASE_2, self.cfg.total_tokens - half, 2)), start=1):
-            docs = _weighted(phase, seed=self.cfg.seed + seed_offset)
-            packed = _pack(docs, self.tokenizer, self.cfg.max_seq_len, budget)
+        phases = (
+            (1, PHASE_1, half, 1),
+            (2, PHASE_2, self.cfg.total_tokens - half, 2),
+        )
+        skipped = self.start_tokens
+        for idx, phase, budget, phase_seed in phases:
+            if skipped >= budget:
+                skipped -= budget
+                continue
+            remaining = budget - skipped
+            skipped = 0
+            docs = _weighted(
+                phase,
+                seed=self.cfg.seed + phase_seed + self.seed_offset,
+                data_dir=self.cfg.data_dir,
+            )
+            packed = _pack(docs, self.tokenizer, self.cfg.max_seq_len, remaining)
             for batch in self._batched(packed):
                 yield batch
             missing = sorted(set(phase) & set(dropped_sources))
-            print(f"[data] phase {idx} done: {len(phase) - len(missing)}/{len(phase)} sources active"
-                  + (f", dropped: {', '.join(missing)}" if missing else ""))
+            print(
+                f"[data] phase {idx} done: {len(phase) - len(missing)}/{len(phase)} sources active"
+                + (f", dropped: {', '.join(missing)}" if missing else "")
+            )
 
     def _batched(self, pairs):
         while True:
@@ -228,9 +310,11 @@ class PhaseLoader(torch.utils.data.IterableDataset):
                 return
             yield (torch.stack([x for x, _ in chunk]), torch.stack([y for _, y in chunk]))
 
-def build_loader(cfg, tokenizer) -> torch.utils.data.DataLoader:
-    dataset = PhaseLoader(cfg, tokenizer)
+
+def build_loader(cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0) -> torch.utils.data.DataLoader:
+    dataset = PhaseLoader(cfg, tokenizer, start_tokens=start_tokens, seed_offset=seed_offset)
     return torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0)
+
 
 class EvalLoader(torch.utils.data.IterableDataset):
     def __init__(self, cfg, tokenizer):
@@ -240,13 +324,20 @@ class EvalLoader(torch.utils.data.IterableDataset):
     def __iter__(self):
         eval_steps = max(1, getattr(self.cfg, "eval_steps", 4))
         budget = self.cfg.max_seq_len * self.cfg.micro_batch_size * eval_steps
-        docs = ((EVAL_SOURCE.name, text) for text in _stream(EVAL_SOURCE, seed=self.cfg.seed))
+        docs = _weighted(
+            {EVAL_SOURCE.name: 1.0},
+            seed=self.cfg.seed,
+            stream_fn=lambda _: _stream(EVAL_SOURCE, seed=self.cfg.seed, data_dir=self.cfg.data_dir),
+            data_dir=self.cfg.data_dir,
+            max_retries=3,
+        )
         packed = _pack(docs, self.tokenizer, self.cfg.max_seq_len, budget)
         while True:
             chunk = list(itertools.islice(packed, self.cfg.micro_batch_size))
             if len(chunk) < self.cfg.micro_batch_size:
                 return
             yield (torch.stack([x for x, _ in chunk]), torch.stack([y for _, y in chunk]))
+
 
 def build_eval_loader(cfg, tokenizer) -> torch.utils.data.DataLoader:
     dataset = EvalLoader(cfg, tokenizer)

@@ -4,8 +4,22 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 if TYPE_CHECKING:
     from config import Config
+
+
+def _detect_sdpa_gqa() -> bool:
+    try:
+        t = torch.empty(1, 1, 1, 1, device="cpu")
+        F.scaled_dot_product_attention(t, t, t, enable_gqa=True)
+        return True
+    except TypeError:
+        return False
+
+
+_SDPA_HAS_GQA = _detect_sdpa_gqa()
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -16,7 +30,8 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_fp32 = x.float()
         normed = x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(-1, keepdim=True) + self.eps)
-        return normed.to(dtype=x.dtype) * self.weight
+        return (normed * self.weight.float()).to(dtype=x.dtype)
+
 
 class RoPE(nn.Module):
     def __init__(self, dim: int, max_seq_len: int, theta: float = 100_000.0):
@@ -38,8 +53,9 @@ class RoPE(nn.Module):
         rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
         return x * cos + rotated * sin
 
+
 class Attention(nn.Module):
-    def __init__(self, cfg: Config, local: bool = False):
+    def __init__(self, cfg: Config, *, local: bool = False, layer_idx: int = 0):
         super().__init__()
         self.n_heads = cfg.n_heads
         self.n_kv_heads = cfg.n_kv_heads
@@ -47,36 +63,79 @@ class Attention(nn.Module):
         self.head_dim = cfg.d_model // cfg.n_heads
         self.dropout = cfg.dropout
         self.window = cfg.sliding_window if local else 0
+        self.layer_idx = layer_idx
+        self.use_v_res = bool(getattr(cfg, "value_residual", False)) and layer_idx > 0
 
         self.q_proj = nn.Linear(cfg.d_model, cfg.n_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(cfg.n_heads * self.head_dim, cfg.d_model, bias=False)
 
-        self.rope = RoPE(self.head_dim, cfg.max_seq_len, theta=cfg.rope_theta)
         self.q_norm = RMSNorm(self.head_dim) if cfg.qk_norm else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim) if cfg.qk_norm else nn.Identity()
+        if self.use_v_res:
+            self.v_lambda = nn.Parameter(torch.tensor(-2.0))
 
-    def forward(self, x: torch.Tensor, pos_offset: int = 0, local_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: RoPE,
+        *,
+        pos_offset: int = 0,
+        global_mask: torch.Tensor | None = None,
+        local_mask: torch.Tensor | None = None,
+        v0: torch.Tensor | None = None,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        q = self.rope(self.q_norm(q), pos_offset=pos_offset)
-        k = self.rope(self.k_norm(k), pos_offset=pos_offset)
+        if self.layer_idx == 0:
+            v0 = v
+        elif self.use_v_res and v0 is not None:
+            lam = torch.sigmoid(self.v_lambda).to(dtype=v.dtype)
+            v = (1.0 - lam) * v + lam * v0
+
+        q = rope(self.q_norm(q), pos_offset=pos_offset)
+        k = rope(self.k_norm(k), pos_offset=pos_offset)
+
+        if past_kv is not None:
+            k = torch.cat((past_kv[0], k), dim=2)
+            v = torch.cat((past_kv[1], v), dim=2)
+        present_kv = (k, v) if use_cache else None
+
+        k_attn, v_attn = k, v
+        if self.window and T == 1 and k.shape[2] > self.window:
+            k_attn = k[:, :, -self.window :]
+            v_attn = v[:, :, -self.window :]
+            attn_mask = None
+            is_causal = False
+        elif T == 1 and past_kv is not None:
+            attn_mask = None
+            is_causal = False
+        else:
+            attn_mask = local_mask if self.window else global_mask
+            is_causal = attn_mask is None
 
         drop_p = self.dropout if self.training else 0.0
-        if self.n_rep > 1:
-            k = k.repeat_interleave(self.n_rep, dim=1)
-            v = v.repeat_interleave(self.n_rep, dim=1)
-        attn_mask = local_mask if self.window else None
-        y = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask, is_causal=attn_mask is None, dropout_p=drop_p
-        )
+        if self.n_rep > 1 and _SDPA_HAS_GQA:
+            y = F.scaled_dot_product_attention(
+                q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p, enable_gqa=True
+            )
+        else:
+            if self.n_rep > 1:
+                k_attn = k_attn.repeat_interleave(self.n_rep, dim=1)
+                v_attn = v_attn.repeat_interleave(self.n_rep, dim=1)
+            y = F.scaled_dot_product_attention(
+                q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p
+            )
 
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
-        return self.o_proj(y)
+        return self.o_proj(y), v0, present_kv
+
 
 class MLP(nn.Module):
     def __init__(self, cfg: Config):
@@ -88,29 +147,72 @@ class MLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
+
 class Block(nn.Module):
-    def __init__(self, cfg: Config, local: bool = False):
+    def __init__(self, cfg: Config, *, local: bool = False, layer_idx: int = 0):
         super().__init__()
+        self.local = local
         self.attn_norm = RMSNorm(cfg.d_model)
-        self.attn = Attention(cfg, local=local)
+        self.attn = Attention(cfg, local=local, layer_idx=layer_idx)
+        sandwich = bool(getattr(cfg, "sandwich_norm", False))
+        self.post_attn_norm = RMSNorm(cfg.d_model) if sandwich else nn.Identity()
         self.mlp_norm = RMSNorm(cfg.d_model)
         self.mlp = MLP(cfg)
+        self.post_mlp_norm = RMSNorm(cfg.d_model) if sandwich else nn.Identity()
         self.drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, x: torch.Tensor, pos_offset: int = 0, local_mask: torch.Tensor | None = None) -> torch.Tensor:
-        x = x + self.drop(self.attn(self.attn_norm(x), pos_offset=pos_offset, local_mask=local_mask))
-        x = x + self.drop(self.mlp(self.mlp_norm(x)))
-        return x
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: RoPE,
+        *,
+        pos_offset: int = 0,
+        global_mask: torch.Tensor | None = None,
+        local_mask: torch.Tensor | None = None,
+        v0: torch.Tensor | None = None,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+        attn_out, v0, present_kv = self.attn(
+            self.attn_norm(x),
+            rope,
+            pos_offset=pos_offset,
+            global_mask=global_mask,
+            local_mask=local_mask,
+            v0=v0,
+            past_kv=past_kv,
+            use_cache=use_cache,
+        )
+        x = x + self.drop(self.post_attn_norm(attn_out))
+        x = x + self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(x))))
+        return x, v0, present_kv
+
 
 class Model(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
+        if cfg.d_model % cfg.n_heads != 0:
+            raise ValueError(f"d_model ({cfg.d_model}) must be divisible by n_heads ({cfg.n_heads})")
+        if cfg.n_heads % cfg.n_kv_heads != 0:
+            raise ValueError(f"n_heads ({cfg.n_heads}) must be divisible by n_kv_heads ({cfg.n_kv_heads})")
         self.cfg = cfg
+        head_dim = cfg.d_model // cfg.n_heads
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.embed_drop = nn.Dropout(cfg.dropout)
         local_pattern = cfg.sliding_window > 0 and cfg.global_attention_every > 1
+        self.rope_global = RoPE(head_dim, cfg.max_seq_len, theta=cfg.rope_theta)
+        local_theta = float(getattr(cfg, "rope_local_theta", cfg.rope_theta))
+        self.rope_local = (
+            RoPE(head_dim, cfg.max_seq_len, theta=local_theta)
+            if local_pattern and local_theta != cfg.rope_theta
+            else self.rope_global
+        )
         self.layers = nn.ModuleList([
-            Block(cfg, local=local_pattern and (i + 1) % cfg.global_attention_every != 0)
+            Block(
+                cfg,
+                local=local_pattern and (i + 1) % cfg.global_attention_every != 0,
+                layer_idx=i,
+            )
             for i in range(cfg.n_layers)
         ])
         self.norm = RMSNorm(cfg.d_model)
@@ -129,23 +231,63 @@ class Model(nn.Module):
             if name.endswith(("o_proj.weight", "down_proj.weight")):
                 nn.init.normal_(param, mean=0.0, std=residual_std)
 
-    def forward(self, input_ids: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
-        if pos_offset + input_ids.shape[1] > self.cfg.max_seq_len:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        pos_offset: int | None = None,
+        *,
+        past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        past_len = past_key_values[0][0].shape[2] if past_key_values else 0
+        if pos_offset is None:
+            pos_offset = past_len
+        T = input_ids.shape[1]
+        if pos_offset + T > self.cfg.max_seq_len:
             raise ValueError(
-                f"sequence end {pos_offset + input_ids.shape[1]} exceeds max_seq_len {self.cfg.max_seq_len}"
+                f"sequence end {pos_offset + T} exceeds max_seq_len {self.cfg.max_seq_len}"
             )
         x = self.embed_drop(self.tok_emb(input_ids))
-        T = input_ids.shape[1]
+
+        kv_len = past_len + T
+        global_mask = None
         local_mask = None
-        if self.cfg.sliding_window > 0 and self.cfg.global_attention_every > 1 and T > self.cfg.sliding_window:
-            pos = torch.arange(T, device=x.device)
-            local_mask = (pos[None, :] <= pos[:, None]) & (
-                pos[None, :] >= pos[:, None] - (self.cfg.sliding_window - 1)
+        has_local = self.cfg.sliding_window > 0 and self.cfg.global_attention_every > 1
+        if T > 1:
+            if past_len > 0:
+                q_pos = torch.arange(past_len, kv_len, device=x.device)
+                k_pos = torch.arange(kv_len, device=x.device)
+                global_mask = k_pos[None, :] <= q_pos[:, None]
+                if has_local:
+                    local_mask = global_mask & (k_pos[None, :] >= q_pos[:, None] - (self.cfg.sliding_window - 1))
+            elif has_local and T > self.cfg.sliding_window:
+                pos = torch.arange(T, device=x.device)
+                local_mask = (pos[None, :] <= pos[:, None]) & (
+                    pos[None, :] >= pos[:, None] - (self.cfg.sliding_window - 1)
+                )
+
+        v0 = None
+        present_key_values = [] if use_cache else None
+        for i, layer in enumerate(self.layers):
+            rope = self.rope_local if layer.local else self.rope_global
+            layer_past = past_key_values[i] if past_key_values is not None else None
+            x, v0, present_kv = layer(
+                x,
+                rope,
+                pos_offset=pos_offset,
+                global_mask=global_mask,
+                local_mask=local_mask,
+                v0=v0,
+                past_kv=layer_past,
+                use_cache=use_cache,
             )
-        for layer in self.layers:
-            x = layer(x, pos_offset=pos_offset, local_mask=local_mask)
+            if use_cache:
+                present_key_values.append(present_kv)
+
         logits = self.lm_head(self.norm(x))
         cap = self.cfg.logit_softcap
         if cap > 0:
             logits = (torch.tanh(logits.float() / cap) * cap).to(logits.dtype)
+        if use_cache:
+            return logits, present_key_values
         return logits

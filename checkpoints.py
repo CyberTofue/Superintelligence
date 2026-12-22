@@ -84,3 +84,4 @@ def stage_complete(cfg, stage: str) -> bool:
     if not os.path.exists(latest) or not os.path.exists(status_path):
         return False
     return bool(read_status(cfg, stage).get("complete"))
+

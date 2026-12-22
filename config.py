@@ -4,18 +4,21 @@ from dataclasses import dataclass
 class Config:
 
     vocab_size: int = 32064
-    d_model: int = 576
-    n_layers: int = 15
-    n_heads: int = 9
-    n_kv_heads: int = 3
-    d_ff: int = 1536
+    d_model: int = 512
+    n_layers: int = 20
+    n_heads: int = 8
+    n_kv_heads: int = 2
+    d_ff: int = 1408
     max_seq_len: int = 2048
     rope_theta: float = 100_000.0
+    rope_local_theta: float = 10_000.0
     sliding_window: int = 1024
     global_attention_every: int = 4
     logit_softcap: float = 30.0
     tie_embeddings: bool = True
     qk_norm: bool = True
+    sandwich_norm: bool = True
+    value_residual: bool = True
 
     dropout: float = 0.0
     weight_decay: float = 0.1
@@ -25,10 +28,10 @@ class Config:
     grad_accum_steps: int = 4
     lr: float = 6e-4
     min_lr: float = 6e-5
-    muon_lr: float = 0.02
+    muon_lr: float = 6e-4
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
-    muon_weight_decay: float = 0.0
+    muon_weight_decay: float = 0.1
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.1
     total_tokens: int = 20_000_000_000
@@ -42,6 +45,7 @@ class Config:
 
     save_interval: int = 500
     reset_optimizer_at_phase: bool = False
+    data_dir: str = "data"
     ckpt_dir: str = "checkpoints"
     export_dir: str = "exports"
     pretrain_output: str = "checkpoints/pretrain/latest.pt"
@@ -60,10 +64,12 @@ class Config:
     grpo_lr: float = 1e-5
     grpo_min_lr: float = 1e-6
     grpo_warmup_steps: int = 10
-    grpo_kl_coef: float = 0.04
+    grpo_kl_coef: float = 0.01
     grpo_clip_eps: float = 0.2
-    grpo_max_new_tokens: int = 128
+    grpo_clip_eps_high: float = 0.28
+    grpo_max_new_tokens: int = 256
     grpo_temperature: float = 0.8
+    grpo_max_resample_factor: int = 4
     grpo_gsm8k_weight: float = 0.4
     grpo_math_weight: float = 0.25
     grpo_openmath_weight: float = 0.15
