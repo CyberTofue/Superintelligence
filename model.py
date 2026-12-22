@@ -1,4 +1,4 @@
-"""Modern decoder-only transformer with GQA, QK-norm, RoPE, SwiGLU, and hybrid sliding-window attention."""
+"""Decoder-only transformer architecture with GQA, QK-norm, RoPE, SwiGLU, and hybrid sliding-window attention."""
 
 import math
 import torch
