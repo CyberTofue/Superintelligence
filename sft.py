@@ -1,4 +1,6 @@
+import math
 import os
+import random
 import re
 import time
 import torch
@@ -6,12 +8,159 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
+from data import Source, stream_source
 from model import Model
 from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
+_SFT_MATH_CONFIGS = (
+    "algebra",
+    "counting_and_probability",
+    "geometry",
+    "intermediate_algebra",
+    "number_theory",
+    "prealgebra",
+    "precalculus",
+)
+_SFT_OPENMATH_SOURCE = Source(
+    "openmath_cot_sft",
+    "nvidia/OpenMathReasoning",
+    None,
+    "cot",
+    ("problem", "generated_solution", "expected_answer"),
+)
+
 
 def _clean_answer(answer: str) -> str:
-    return re.sub(r"<<[^>]*>>", "", answer).strip()
+    cleaned = re.sub(r"<<[^>]*>>", "", answer).strip()
+    match = re.search(r"####\s*([^\n]+)", cleaned)
+    if match:
+        body = cleaned[: match.start()].strip()
+        final = match.group(1).strip()
+        return f"{body}\n\n\\boxed{{{final}}}" if body else f"\\boxed{{{final}}}"
+    return cleaned
+
+
+def _format_gsm8k_pair(ex: dict) -> tuple[str, str] | None:
+    q = (ex.get("question") or "").strip()
+    a = _clean_answer(ex.get("answer") or "")
+    if not q or not a:
+        return None
+    return f"{q}\n\nPut your final answer inside \\boxed{{}}.", a
+
+
+def _gsm8k_sft_stream(cfg: Config, seed_offset: int = 0):
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    base_ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+    epoch = 0
+    while True:
+        for ex in base_ds.shuffle(seed=cfg.seed + seed_offset + epoch):
+            pair = _format_gsm8k_pair(ex)
+            if pair is not None:
+                yield pair
+        epoch += 1
+
+
+def _math_sft_stream(cfg: Config, seed_offset: int = 0):
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    datasets = [
+        load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir)
+        for name in _SFT_MATH_CONFIGS
+    ]
+    epoch = 0
+    while True:
+        iters = [iter(ds.shuffle(seed=cfg.seed + seed_offset + epoch * 17 + i)) for i, ds in enumerate(datasets)]
+        alive = list(range(len(iters)))
+        while alive:
+            for idx in list(alive):
+                try:
+                    ex = next(iters[idx])
+                except StopIteration:
+                    alive.remove(idx)
+                    continue
+                prob = (ex.get("problem") or "").strip()
+                sol = (ex.get("solution") or "").strip()
+                if prob and sol:
+                    yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", sol
+        epoch += 1
+
+
+def _openmath_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_OPENMATH_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            prob = (ex.get("problem") or "").strip()
+            sol = (ex.get("generated_solution") or "").strip()
+            ans = (ex.get("expected_answer") or "").strip()
+            if not prob or not sol:
+                continue
+            if ans and "\\boxed{" not in sol:
+                sol = f"{sol}\n\n\\boxed{{{ans}}}"
+            yielded = True
+            yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", sol
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _arc_sft_stream(cfg: Config, seed_offset: int = 0):
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    datasets = [
+        load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir)
+        for name in ("ARC-Challenge", "ARC-Easy")
+    ]
+    epoch = 0
+    while True:
+        iters = [iter(ds.shuffle(seed=cfg.seed + seed_offset + epoch * 7 + i)) for i, ds in enumerate(datasets)]
+        alive = list(range(len(iters)))
+        while alive:
+            for idx in list(alive):
+                try:
+                    ex = next(iters[idx])
+                except StopIteration:
+                    alive.remove(idx)
+                    continue
+                ans = (ex.get("answerKey") or "").strip()
+                choices = ex.get("choices") or {}
+                texts = choices.get("text") or []
+                labels = choices.get("label") or []
+                if not ans or not texts:
+                    continue
+                options = "\n".join(f"{label}. {text}" for label, text in zip(labels, texts))
+                label_map = dict(zip(labels, texts))
+                chosen = label_map.get(ans, "")
+                prompt = f"{ex['question']}\n{options}\nPut the final answer letter inside \\boxed{{}}."
+                reply = f"The correct option is {ans}: {chosen}\n\n\\boxed{{{ans}}}" if chosen else f"\\boxed{{{ans}}}"
+                yield prompt, reply
+        epoch += 1
+
+
+def _sft_example_stream(cfg: Config, seed_offset: int = 0):
+    sources = [
+        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.35), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
+        ("math", getattr(cfg, "sft_math_weight", 0.25), lambda: _math_sft_stream(cfg, seed_offset)),
+        ("openmath", getattr(cfg, "sft_openmath_weight", 0.25), lambda: _openmath_sft_stream(cfg, seed_offset)),
+        ("arc", getattr(cfg, "sft_arc_weight", 0.15), lambda: _arc_sft_stream(cfg, seed_offset)),
+    ]
+    sources = [s for s in sources if s[1] > 0]
+    rng = random.Random(cfg.seed + seed_offset)
+    iters: list = [None] * len(sources)
+    alive = list(range(len(sources)))
+    while alive:
+        weights = [sources[i][1] for i in alive]
+        idx = rng.choices(alive, weights=weights, k=1)[0]
+        try:
+            if iters[idx] is None:
+                iters[idx] = iter(sources[idx][2]())
+            yield next(iters[idx])
+        except StopIteration:
+            alive.remove(idx)
+        except Exception as exc:
+            print(f"[sft] source dropped: {sources[idx][0]} ({type(exc).__name__}: {exc})")
+            alive.remove(idx)
 
 
 def format_sft_example(question: str, answer: str, tok, max_seq_len: int) -> tuple[list[int], list[int]]:
@@ -35,41 +184,91 @@ def format_sft_example(question: str, answer: str, tok, max_seq_len: int) -> tup
     return full_ids, labels
 
 
+def _pack_sft_batch(buf_ids: list[list[int]], buf_labels: list[list[int]], pad_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+    max_len = max(len(seq) for seq in buf_ids)
+    xb = torch.full((len(buf_ids), max_len), pad_id, dtype=torch.long)
+    yb = torch.full((len(buf_ids), max_len), -100, dtype=torch.long)
+    for i, (seq_ids, seq_labels) in enumerate(zip(buf_ids, buf_labels)):
+        xb[i, : len(seq_ids)] = torch.tensor(seq_ids, dtype=torch.long)
+        yb[i, : len(seq_labels)] = torch.tensor(seq_labels, dtype=torch.long)
+    return xb, yb
+
+
 def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
-    cache_dir = os.path.join(cfg.data_dir, "datasets")
-    os.makedirs(cache_dir, exist_ok=True)
-    base_ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
-    epoch = 0
-    while True:
-        ds = base_ds.shuffle(seed=cfg.seed + seed_offset + epoch)
-        epoch += 1
-        buf_ids, buf_labels = [], []
-        for ex in ds:
-            ids, labels = format_sft_example(ex["question"], _clean_answer(ex["answer"]), tok, cfg.max_seq_len)
-            if len(ids) < 2 or not any(label != -100 for label in labels[1:]):
-                continue
-            buf_ids.append(ids)
-            buf_labels.append(labels)
-            if len(buf_ids) == cfg.micro_batch_size:
-                max_len = max(len(seq) for seq in buf_ids)
-                xb = torch.full((len(buf_ids), max_len), pad_id, dtype=torch.long)
-                yb = torch.full((len(buf_ids), max_len), -100, dtype=torch.long)
-                for i, (seq_ids, seq_labels) in enumerate(zip(buf_ids, buf_labels)):
-                    xb[i, : len(seq_ids)] = torch.tensor(seq_ids, dtype=torch.long)
-                    yb[i, : len(seq_labels)] = torch.tensor(seq_labels, dtype=torch.long)
-                yield xb, yb
-                buf_ids, buf_labels = [], []
-        if buf_ids:
-            max_len = max(len(seq) for seq in buf_ids)
-            xb = torch.full((len(buf_ids), max_len), pad_id, dtype=torch.long)
-            yb = torch.full((len(buf_ids), max_len), -100, dtype=torch.long)
-            for i, (seq_ids, seq_labels) in enumerate(zip(buf_ids, buf_labels)):
-                xb[i, : len(seq_ids)] = torch.tensor(seq_ids, dtype=torch.long)
-                yb[i, : len(seq_labels)] = torch.tensor(seq_labels, dtype=torch.long)
-            yield xb, yb
+    buf_ids, buf_labels = [], []
+    for question, answer in _sft_example_stream(cfg, seed_offset=seed_offset):
+        ids, labels = format_sft_example(question, answer, tok, cfg.max_seq_len)
+        if len(ids) < 2 or not any(label != -100 for label in labels[1:]):
+            continue
+        buf_ids.append(ids)
+        buf_labels.append(labels)
+        if len(buf_ids) == cfg.micro_batch_size:
+            yield _pack_sft_batch(buf_ids, buf_labels, pad_id)
+            buf_ids, buf_labels = [], []
+    if buf_ids:
+        yield _pack_sft_batch(buf_ids, buf_labels, pad_id)
+
+
+@torch.no_grad()
+def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[float, float]:
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    if pad_id is None:
+        return float("nan"), float("nan")
+    try:
+        cache_dir = os.path.join(cfg.data_dir, "datasets")
+        os.makedirs(cache_dir, exist_ok=True)
+        ds = load_dataset("openai/gsm8k", name="main", split="test", cache_dir=cache_dir)
+    except Exception as exc:
+        print(f"[sft] eval skipped: {type(exc).__name__}: {exc}")
+        return float("nan"), float("nan")
+    was_training = model.training
+    model.eval()
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    max_batches = max(1, getattr(cfg, "sft_eval_steps", 8))
+    total_loss = 0.0
+    total_correct = 0
+    total_tokens = 0
+    batches_done = 0
+    buf_ids, buf_labels = [], []
+    for ex in ds:
+        pair = _format_gsm8k_pair(ex)
+        if pair is None:
+            continue
+        ids, labels = format_sft_example(pair[0], pair[1], tok, cfg.max_seq_len)
+        if len(ids) < 2 or not any(label != -100 for label in labels[1:]):
+            continue
+        buf_ids.append(ids)
+        buf_labels.append(labels)
+        if len(buf_ids) == cfg.micro_batch_size:
+            xb, yb = _pack_sft_batch(buf_ids, buf_labels, pad_id)
+            buf_ids, buf_labels = [], []
+            xb = xb.to(device, non_blocking=True)
+            yb = yb.to(device, non_blocking=True)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                logits = model(xb)
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = yb[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+            mask = shift_labels != -100
+            total_loss += loss.item()
+            total_correct += int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
+            total_tokens += int(mask.sum().item())
+            batches_done += 1
+            if batches_done >= max_batches:
+                break
+    if was_training:
+        model.train()
+    if total_tokens == 0:
+        return float("nan"), float("nan")
+    return total_loss / total_tokens, total_correct / total_tokens
 
 
 def save_sft_checkpoint(path: str, step: int, tokens_seen: int, model: Model, optimizer: torch.optim.Optimizer, cfg: Config, *, stage: str = "sft", complete: bool = False, metrics: dict | None = None) -> None:
@@ -113,12 +312,15 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     warmup_steps = min(cfg.sft_warmup_steps, total_steps)
     min_ratio = cfg.sft_min_lr / cfg.sft_lr if cfg.sft_lr > 0 else 1.0
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    eval_interval = getattr(cfg, "sft_eval_interval", 50)
     save_interval = getattr(cfg, "sft_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "sft")
     status = read_status(cfg, "sft")
-    best_loss = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
+    best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
+    latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
+    metric_name = status.get("metric_name")
     if start_step >= total_steps:
-        save_status(cfg, "sft", complete=True, step=start_step, metric_name="train_loss", latest_metric=status.get("latest_metric"), best_metric=best_loss)
+        save_status(cfg, "sft", complete=True, step=start_step, metric_name=metric_name or "val_loss", latest_metric=latest_metric, best_metric=best_metric)
         return model
     loader = iter(_sft_batches(cfg, tok, seed_offset=start_step))
     model.train()
@@ -137,7 +339,10 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 xb, yb = next(loader)
             except StopIteration:
                 loader = iter(_sft_batches(cfg, tok, seed_offset=step))
-                xb, yb = next(loader)
+                try:
+                    xb, yb = next(loader)
+                except StopIteration:
+                    break
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
@@ -176,18 +381,33 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 f"loss {avg_loss:.4f} | acc {avg_acc:.4f} | "
                 f"lr {optimizer.param_groups[0]['lr']:.2e} | {(tokens_seen - start_tokens) / elapsed:.0f} tok/s"
             )
-            if best_loss is None or avg_loss < best_loss:
-                best_loss = avg_loss
-                save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics={"train_loss": avg_loss, "train_acc": avg_acc})
+        step_metrics = {}
+        if eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
+            val_loss, val_acc = evaluate_sft(model, cfg, tok, device)
+            if math.isfinite(val_loss):
+                ppl = math.exp(min(val_loss, 20.0))
+                print(f"[sft eval step {step}] val_loss {val_loss:.4f} | ppl {ppl:.2f} | val_acc {val_acc:.4f}")
+                metric_name = "val_loss"
+                latest_metric = val_loss
+                step_metrics = {"val_loss": val_loss, "val_acc": val_acc, "train_loss": avg_loss}
+                if best_metric is None or val_loss < best_metric:
+                    best_metric = val_loss
+                    save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
         if save_interval > 0 and step % save_interval == 0 and step != total_steps:
-            save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics={"train_loss": avg_loss, "train_acc": avg_acc})
-            save_status(cfg, "sft", complete=False, step=step, metric_name="train_loss", latest_metric=avg_loss, best_metric=best_loss)
+            metrics = step_metrics or {"train_loss": avg_loss, "train_acc": avg_acc}
+            save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=metrics)
+            save_status(cfg, "sft", complete=False, step=step, metric_name=metric_name or "train_loss", latest_metric=latest_metric if latest_metric is not None else avg_loss, best_metric=best_metric)
         if step == total_steps:
-            if best_loss is None:
-                best_loss = avg_loss
+            if best_metric is None:
+                metric_name = "train_loss"
+                latest_metric = avg_loss
+                best_metric = avg_loss
                 save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics={"train_loss": avg_loss, "train_acc": avg_acc})
-            save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=True, metrics={"train_loss": avg_loss, "train_acc": avg_acc})
-            save_status(cfg, "sft", complete=True, step=step, metric_name="train_loss", latest_metric=avg_loss, best_metric=best_loss)
+            elif latest_metric is None:
+                latest_metric = avg_loss
+            metrics = step_metrics or {"train_loss": avg_loss, "train_acc": avg_acc}
+            save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=True, metrics=metrics)
+            save_status(cfg, "sft", complete=True, step=step, metric_name=metric_name or "train_loss", latest_metric=latest_metric, best_metric=best_metric)
     return model
 
 

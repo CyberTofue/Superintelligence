@@ -20,6 +20,7 @@ MATH_CONFIGS = (
     "prealgebra",
     "precalculus",
 )
+_OPENMATH_SOURCE = Source("openmath_cot", "nvidia/OpenMathReasoning", None, "cot", ("problem", "expected_answer"))
 
 
 def _extract_boxed(text: str) -> str | None:
@@ -94,7 +95,13 @@ def extract_answer(text: str) -> str | None:
     return None
 
 
-_OPENMATH_SOURCE = Source("openmath_cot", "nvidia/OpenMathReasoning", None, "cot", ("problem", "expected_answer"))
+def _score_completion(text: str, answer: str, format_reward: float = 0.1) -> float:
+    pred = extract_answer(text)
+    if pred == answer:
+        return 1.0
+    if format_reward > 0.0 and _extract_boxed(text) is not None:
+        return format_reward
+    return 0.0
 
 
 def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
@@ -105,7 +112,7 @@ def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
     for ex in ds:
         ans = extract_answer(ex["answer"])
         if ans is not None:
-            yield ex["question"], ans
+            yield f"{ex['question']}\n\nPut your final answer inside \\boxed{{}}.", ans
 
 
 def _math_prompts(cfg: Config, seed_offset: int = 0):
@@ -164,19 +171,22 @@ def _arc_prompts(cfg: Config, seed_offset: int = 0):
 
 def _prompt_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.4), iter(_gsm8k_prompts(cfg, seed_offset))),
-        ("math", getattr(cfg, "grpo_math_weight", 0.25), iter(_math_prompts(cfg, seed_offset))),
-        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.15), iter(_openmath_prompts(cfg, seed_offset))),
-        ("arc", getattr(cfg, "grpo_arc_weight", 0.2), iter(_arc_prompts(cfg, seed_offset))),
+        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.4), lambda: _gsm8k_prompts(cfg, seed_offset)),
+        ("math", getattr(cfg, "grpo_math_weight", 0.25), lambda: _math_prompts(cfg, seed_offset)),
+        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.15), lambda: _openmath_prompts(cfg, seed_offset)),
+        ("arc", getattr(cfg, "grpo_arc_weight", 0.2), lambda: _arc_prompts(cfg, seed_offset)),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
+    iters: list = [None] * len(sources)
     alive = list(range(len(sources)))
     while alive:
         weights = [sources[i][1] for i in alive]
         idx = rng.choices(alive, weights=weights, k=1)[0]
         try:
-            yield next(sources[idx][2])
+            if iters[idx] is None:
+                iters[idx] = iter(sources[idx][2]())
+            yield next(iters[idx])
         except StopIteration:
             alive.remove(idx)
         except Exception as exc:
@@ -257,6 +267,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     model.eval()
     max_new = max(1, min(cfg.grpo_max_new_tokens, cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    format_reward = float(getattr(cfg, "grpo_format_reward", 0.1))
     completions = _sample_group(model, tok, prompt_ids, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device)
     rollouts = []
     for comp_ids in completions:
@@ -267,12 +278,48 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
             ref_logp = _completion_logprobs(ref_model, prompt_ids, comp_ids, device)
         if old_logp.numel() == 0 or ref_logp.numel() == 0:
             continue
-        pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
-        reward = 1.0 if pred == answer else 0.0
+        decoded = tok.decode(comp_ids, skip_special_tokens=True)
+        reward = _score_completion(decoded, answer, format_reward=format_reward)
         rollouts.append((comp_ids, old_logp.detach(), ref_logp.detach(), reward))
     if was_training:
         model.train()
     return rollouts
+
+
+@torch.no_grad()
+def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> float:
+    try:
+        cache_dir = os.path.join(cfg.data_dir, "datasets")
+        os.makedirs(cache_dir, exist_ok=True)
+        ds = load_dataset("openai/gsm8k", name="main", split="test", cache_dir=cache_dir)
+    except Exception as exc:
+        print(f"[grpo] eval skipped: {type(exc).__name__}: {exc}")
+        return float("nan")
+    was_training = model.training
+    model.eval()
+    max_prompt = max(1, cfg.max_seq_len - min(cfg.grpo_max_new_tokens, cfg.max_seq_len - 1))
+    n_samples = max(1, getattr(cfg, "grpo_eval_samples", 32))
+    correct = 0
+    total = 0
+    for ex in ds:
+        ans = extract_answer(ex["answer"])
+        if ans is None:
+            continue
+        q = f"{ex['question']}\n\nPut your final answer inside \\boxed{{}}."
+        prompt_text = tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True)
+        prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:]
+        comp_ids = _sample_completion(model, tok, prompt_ids, cfg.grpo_max_new_tokens, 0.0, device)
+        pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
+        if pred == ans:
+            correct += 1
+        total += 1
+        if total >= n_samples:
+            break
+    if was_training:
+        model.train()
+    if total == 0:
+        return float("nan")
+    return correct / total
 
 
 def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model, optimizer: torch.optim.Optimizer, cfg: Config, *, complete: bool = False, metrics: dict | None = None) -> None:
@@ -324,13 +371,14 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     total_steps = max(1, cfg.grpo_steps)
     if start_step >= total_steps:
         status = read_status(cfg, "grpo")
-        save_status(cfg, "grpo", complete=True, step=start_step, metric_name=status.get("metric_name", "reward"), latest_metric=status.get("latest_metric"), best_metric=status.get("best_metric"))
+        save_status(cfg, "grpo", complete=True, step=start_step, metric_name=status.get("metric_name", "val_acc"), latest_metric=status.get("latest_metric"), best_metric=status.get("best_metric"))
         return model
     warmup_steps = min(cfg.grpo_warmup_steps, total_steps)
     min_ratio = cfg.grpo_min_lr / cfg.grpo_lr if cfg.grpo_lr > 0 else 1.0
     clip_eps_low = cfg.grpo_clip_eps
     clip_eps_high = getattr(cfg, "grpo_clip_eps_high", cfg.grpo_clip_eps)
     max_resample_factor = max(1, getattr(cfg, "grpo_max_resample_factor", 4))
+    eval_interval = getattr(cfg, "grpo_eval_interval", 25)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     stream_epoch = start_step
     prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
@@ -338,8 +386,9 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     save_interval = getattr(cfg, "grpo_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "grpo")
     status = read_status(cfg, "grpo")
-    best_reward = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
-    latest_reward = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
+    best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
+    latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
+    metric_name = status.get("metric_name")
     start = time.time()
     model.train()
     saved_final = False
@@ -378,10 +427,9 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             rewards = torch.tensor([r[3] for r in rollouts], dtype=torch.float32)
             reward_sum += float(rewards.sum().item())
             reward_count += len(rollouts)
-            std = float(rewards.std(unbiased=False).item())
-            if std == 0.0:
+            if float(rewards.std(unbiased=False).item()) == 0.0:
                 continue
-            advantages = ((rewards - rewards.mean()) / (std + 1e-8)).tolist()
+            advantages = (rewards - rewards.mean()).tolist()
             active_groups.append((prompt_ids, rollouts, advantages))
         total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _ in rollouts)
         if total_tokens > 0:
@@ -414,24 +462,34 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                 f"loss {avg_loss:.4f} | groups {len(active_groups)}/{cfg.grpo_prompts_per_step} | "
                 f"lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.1f}s"
             )
-            latest_reward = avg_reward
-            if best_reward is None or avg_reward > best_reward:
-                best_reward = avg_reward
-                save_grpo_checkpoint(best_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
+        if eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
+            val_acc = evaluate_grpo(model, cfg, tok, device)
+            if val_acc == val_acc:
+                print(f"[grpo eval step {step}] val_acc {val_acc:.4f}")
+                metric_name = "val_acc"
+                latest_metric = val_acc
+                metrics["val_acc"] = val_acc
+                if best_metric is None or val_acc > best_metric:
+                    best_metric = val_acc
+                    save_grpo_checkpoint(best_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
         if save_interval > 0 and step % save_interval == 0 and step != total_steps:
             save_grpo_checkpoint(latest_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
-            save_status(cfg, "grpo", complete=False, step=step, metric_name="reward", latest_metric=avg_reward, best_metric=best_reward)
+            save_status(cfg, "grpo", complete=False, step=step, metric_name=metric_name or "reward", latest_metric=latest_metric if latest_metric is not None else avg_reward, best_metric=best_metric)
         if step == total_steps:
-            if best_reward is None:
-                best_reward = avg_reward
+            if best_metric is None:
+                metric_name = "reward"
+                latest_metric = avg_reward
+                best_metric = avg_reward
                 save_grpo_checkpoint(best_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
+            elif latest_metric is None:
+                latest_metric = avg_reward
             save_grpo_checkpoint(latest_path, step, model, ref_model, optimizer, cfg, complete=True, metrics=metrics)
-            save_status(cfg, "grpo", complete=True, step=step, metric_name="reward", latest_metric=avg_reward, best_metric=best_reward)
+            save_status(cfg, "grpo", complete=True, step=step, metric_name=metric_name or "reward", latest_metric=latest_metric, best_metric=best_metric)
             saved_final = True
     if not saved_final:
-        metrics = {"reward": latest_reward if latest_reward is not None else 0.0}
+        metrics = {"reward": latest_metric if latest_metric is not None else 0.0}
         save_grpo_checkpoint(latest_path, last_completed, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
-        save_status(cfg, "grpo", complete=False, step=last_completed, metric_name="reward", latest_metric=latest_reward, best_metric=best_reward)
+        save_status(cfg, "grpo", complete=False, step=last_completed, metric_name=metric_name or "reward", latest_metric=latest_metric, best_metric=best_metric)
     return model
 
 

@@ -65,11 +65,14 @@ class Attention(nn.Module):
         self.window = cfg.sliding_window if local else 0
         self.layer_idx = layer_idx
         self.use_v_res = bool(getattr(cfg, "value_residual", False)) and layer_idx > 0
+        self.use_gate = bool(getattr(cfg, "gated_attention", False))
 
         self.q_proj = nn.Linear(cfg.d_model, cfg.n_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(cfg.n_heads * self.head_dim, cfg.d_model, bias=False)
+        if self.use_gate:
+            self.g_proj = nn.Linear(cfg.d_model, cfg.n_heads, bias=False)
 
         self.q_norm = RMSNorm(self.head_dim) if cfg.qk_norm else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim) if cfg.qk_norm else nn.Identity()
@@ -132,6 +135,10 @@ class Attention(nn.Module):
             y = F.scaled_dot_product_attention(
                 q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p
             )
+
+        if self.use_gate:
+            gate = torch.sigmoid(self.g_proj(x).transpose(1, 2).unsqueeze(-1))
+            y = y * gate
 
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
         return self.o_proj(y), v0, present_kv
@@ -238,6 +245,7 @@ class Model(nn.Module):
         *,
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
         use_cache: bool = False,
+        eos_token_id: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
         past_len = past_key_values[0][0].shape[2] if past_key_values else 0
         if pos_offset is None:
@@ -260,6 +268,15 @@ class Model(nn.Module):
                 global_mask = k_pos[None, :] <= q_pos[:, None]
                 if has_local:
                     local_mask = global_mask & (k_pos[None, :] >= q_pos[:, None] - (self.cfg.sliding_window - 1))
+            elif eos_token_id is not None and (input_ids[:, :-1] == eos_token_id).any():
+                pos = torch.arange(T, device=x.device)
+                causal = pos[None, :] <= pos[:, None]
+                doc_ids = F.pad((input_ids[:, :-1] == eos_token_id).cumsum(dim=1), (1, 0))
+                same_doc = (doc_ids[:, :, None] == doc_ids[:, None, :]).unsqueeze(1)
+                global_mask = causal.unsqueeze(0).unsqueeze(0) & same_doc
+                if has_local:
+                    win = pos[None, :] >= pos[:, None] - (self.cfg.sliding_window - 1)
+                    local_mask = (causal & win).unsqueeze(0).unsqueeze(0) & same_doc
             elif has_local and T > self.cfg.sliding_window:
                 pos = torch.arange(T, device=x.device)
                 local_mask = (pos[None, :] <= pos[:, None]) & (

@@ -19,6 +19,7 @@ class Config:
     qk_norm: bool = True
     sandwich_norm: bool = True
     value_residual: bool = True
+    gated_attention: bool = True
 
     dropout: float = 0.0
     weight_decay: float = 0.1
@@ -51,30 +52,39 @@ class Config:
     pretrain_output: str = "checkpoints/pretrain/latest.pt"
     resume_path: str | None = None
 
-    sft_steps: int = 200
+    sft_steps: int = 400
     sft_lr: float = 1e-4
     sft_min_lr: float = 1e-5
-    sft_warmup_steps: int = 20
+    sft_warmup_steps: int = 40
+    sft_eval_interval: int = 50
+    sft_eval_steps: int = 8
     sft_save_interval: int = 50
+    sft_gsm8k_weight: float = 0.35
+    sft_math_weight: float = 0.25
+    sft_openmath_weight: float = 0.25
+    sft_arc_weight: float = 0.15
     sft_output: str = "checkpoints/sft/latest.pt"
 
-    grpo_steps: int = 100
+    grpo_steps: int = 200
     grpo_prompts_per_step: int = 4
-    grpo_group_size: int = 4
+    grpo_group_size: int = 8
     grpo_lr: float = 1e-5
     grpo_min_lr: float = 1e-6
-    grpo_warmup_steps: int = 10
+    grpo_warmup_steps: int = 20
     grpo_kl_coef: float = 0.01
     grpo_clip_eps: float = 0.2
     grpo_clip_eps_high: float = 0.28
+    grpo_format_reward: float = 0.1
     grpo_max_new_tokens: int = 256
     grpo_temperature: float = 0.8
     grpo_max_resample_factor: int = 4
+    grpo_eval_interval: int = 25
+    grpo_eval_samples: int = 32
     grpo_gsm8k_weight: float = 0.4
     grpo_math_weight: float = 0.25
     grpo_openmath_weight: float = 0.15
     grpo_arc_weight: float = 0.2
-    grpo_save_interval: int = 10
+    grpo_save_interval: int = 25
     grpo_output: str = "checkpoints/grpo/latest.pt"
 
     seed: int = 1337

@@ -31,6 +31,7 @@ class ReasoningLMConfig(PretrainedConfig):
         qk_norm=True,
         sandwich_norm=True,
         value_residual=True,
+        gated_attention=True,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -49,6 +50,7 @@ class ReasoningLMConfig(PretrainedConfig):
         self.qk_norm = qk_norm
         self.sandwich_norm = sandwich_norm
         self.value_residual = value_residual
+        self.gated_attention = gated_attention
 
 
 class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
@@ -75,6 +77,7 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             qk_norm=bool(getattr(config, "qk_norm", True)),
             sandwich_norm=bool(getattr(config, "sandwich_norm", False)),
             value_residual=bool(getattr(config, "value_residual", False)),
+            gated_attention=bool(getattr(config, "gated_attention", False)),
             dropout=0.0,
         )
         self.inner = Model(cfg)
@@ -228,6 +231,7 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "qk_norm": bool(merged["qk_norm"]),
         "sandwich_norm": bool(merged["sandwich_norm"]),
         "value_residual": bool(merged["value_residual"]),
+        "gated_attention": bool(merged["gated_attention"]),
         "tokenizer_name_or_path": tokenizer_name,
         "checkpoint_format": ckpt_format,
     }

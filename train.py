@@ -71,6 +71,7 @@ _MUON_SUFFIXES = (
     ".k_proj.weight",
     ".v_proj.weight",
     ".o_proj.weight",
+    ".g_proj.weight",
     ".gate_proj.weight",
     ".up_proj.weight",
     ".down_proj.weight",
@@ -167,11 +168,12 @@ def evaluate(model: Model, cfg: Config, tok, device: torch.device) -> tuple[floa
     total_loss = 0.0
     correct = 0
     tokens = 0
+    eos_id = getattr(tok, "eos_token_id", None)
     for xb, yb in build_eval_loader(cfg, tok):
         xb = xb.to(device, non_blocking=True)
         yb = yb.to(device, non_blocking=True)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            logits = model(xb)
+            logits = model(xb, eos_token_id=eos_id)
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), yb.view(-1), reduction="sum")
         total_loss += loss.item()
         correct += (logits.argmax(dim=-1) == yb).sum().item()
@@ -328,7 +330,7 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = model(xb)
+                logits = model(xb, eos_token_id=getattr(tok, "eos_token_id", None))
                 raw_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), yb.view(-1))
                 loss = raw_loss / cfg.grad_accum_steps
             loss.backward()
