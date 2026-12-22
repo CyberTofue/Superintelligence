@@ -1,5 +1,3 @@
-"""Supervised fine-tuning stage for GSM8K with chat formatting and prompt-token loss masking."""
-
 import os
 import re
 import time

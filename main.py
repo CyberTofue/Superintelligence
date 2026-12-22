@@ -1,5 +1,3 @@
-"""Pipeline entry point that detects the current training stage, resumes it, and advances automatically."""
-
 import os
 import time
 import torch

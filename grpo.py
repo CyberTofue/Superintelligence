@@ -1,5 +1,3 @@
-"""GRPO reasoning post-training stage with verifiable GSM8K rewards and reference-model KL control."""
-
 import os
 import re
 import time

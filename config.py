@@ -1,5 +1,3 @@
-"""Configuration schema for the reasoning model, optimizer, training stages, and artifact paths."""
-
 from dataclasses import dataclass
 
 @dataclass

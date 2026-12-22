@@ -1,5 +1,3 @@
-"""Manual exporter that packages the latest completed stage for Hugging Face consumption."""
-
 import importlib.util
 import json
 import os

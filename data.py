@@ -1,5 +1,3 @@
-"""Streaming data pipeline for the two-phase pretraining mixture and WikiText evaluation set."""
-
 from __future__ import annotations
 import itertools
 import random

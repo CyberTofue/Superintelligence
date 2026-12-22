@@ -1,5 +1,3 @@
-"""Checkpoint layout and status helpers for per-stage latest and best artifacts."""
-
 import json
 import os
 import torch
