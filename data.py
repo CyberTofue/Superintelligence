@@ -2,7 +2,9 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import queue
 import random
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator
@@ -351,8 +353,55 @@ class PhaseLoader(torch.utils.data.IterableDataset):
             yield (torch.stack([x for x, _ in chunk]), torch.stack([y for _, y in chunk]))
 
 
-def build_loader(cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0) -> torch.utils.data.DataLoader:
+class _PrefetchLoader:
+    def __init__(self, dataset, prefetch: int = 8, pin_memory: bool = False):
+        self.dataset = dataset
+        self.prefetch = max(1, int(prefetch))
+        self.pin_memory = pin_memory
+
+    def __iter__(self):
+        q: queue.Queue = queue.Queue(maxsize=self.prefetch)
+        stop = threading.Event()
+        sentinel = object()
+
+        def worker():
+            try:
+                for xb, yb in self.dataset:
+                    if stop.is_set():
+                        return
+                    if self.pin_memory:
+                        xb = xb.pin_memory()
+                        yb = yb.pin_memory()
+                    while not stop.is_set():
+                        try:
+                            q.put((xb, yb), timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:
+                q.put(exc)
+            finally:
+                q.put(sentinel)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            stop.set()
+
+
+def build_loader(cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0):
     dataset = PhaseLoader(cfg, tokenizer, start_tokens=start_tokens, seed_offset=seed_offset)
+    prefetch = int(getattr(cfg, "prefetch_batches", 8))
+    if prefetch > 0:
+        return _PrefetchLoader(dataset, prefetch=prefetch, pin_memory=torch.cuda.is_available())
     return torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0)
 
 

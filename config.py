@@ -46,6 +46,8 @@ class Config:
     sample_prompt: str = "The"
 
     save_interval: int = 500
+    compile_model: bool = True
+    prefetch_batches: int = 8
     reset_optimizer_at_phase: bool = False
     data_dir: str = "data"
     ckpt_dir: str = "checkpoints"

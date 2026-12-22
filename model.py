@@ -20,6 +20,42 @@ def _detect_sdpa_gqa() -> bool:
 
 _SDPA_HAS_GQA = _detect_sdpa_gqa()
 
+try:
+    from torch.nn.attention.flex_attention import create_block_mask as _create_block_mask
+    from torch.nn.attention.flex_attention import flex_attention as _flex_attention
+    _HAS_FLEX_ATTENTION = True
+except Exception:
+    _create_block_mask = None
+    _flex_attention = None
+    _HAS_FLEX_ATTENTION = False
+
+
+def build_flex_masks(input_ids: torch.Tensor, cfg: Config, eos_token_id: int | None = None):
+    if not _HAS_FLEX_ATTENTION or not input_ids.is_cuda:
+        return None
+    B, T = input_ids.shape
+    if T <= 1:
+        return None
+    has_local = cfg.sliding_window > 0 and cfg.global_attention_every > 1
+    window = cfg.sliding_window
+    if eos_token_id is not None and (input_ids[:, :-1] == eos_token_id).any():
+        doc_ids = F.pad((input_ids[:, :-1] == eos_token_id).cumsum(dim=1), (1, 0))
+        def global_mod(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+        global_bm = _create_block_mask(global_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device, _compile=True)
+        local_bm = None
+        if has_local:
+            def local_mod(b, h, q_idx, kv_idx):
+                return (q_idx >= kv_idx) & ((q_idx - kv_idx) < window) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+            local_bm = _create_block_mask(local_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device, _compile=True)
+        return (global_bm, local_bm)
+    if has_local and T > window:
+        def local_only_mod(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & ((q_idx - kv_idx) < window)
+        local_bm = _create_block_mask(local_only_mod, B=None, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device, _compile=True)
+        return (None, local_bm)
+    return None
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -87,6 +123,7 @@ class Attention(nn.Module):
         pos_offset: int = 0,
         global_mask: torch.Tensor | None = None,
         local_mask: torch.Tensor | None = None,
+        block_mask=None,
         v0: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
@@ -110,31 +147,34 @@ class Attention(nn.Module):
             v = torch.cat((past_kv[1], v), dim=2)
         present_kv = (k, v) if use_cache else None
 
-        k_attn, v_attn = k, v
-        if self.window and T == 1 and k.shape[2] > self.window:
-            k_attn = k[:, :, -self.window :]
-            v_attn = v[:, :, -self.window :]
-            attn_mask = None
-            is_causal = False
-        elif T == 1 and past_kv is not None:
-            attn_mask = None
-            is_causal = False
-        else:
-            attn_mask = local_mask if self.window else global_mask
-            is_causal = attn_mask is None
-
         drop_p = self.dropout if self.training else 0.0
-        if self.n_rep > 1 and _SDPA_HAS_GQA:
-            y = F.scaled_dot_product_attention(
-                q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p, enable_gqa=True
-            )
+        if block_mask is not None and _HAS_FLEX_ATTENTION and drop_p == 0.0:
+            y = _flex_attention(q, k, v, block_mask=block_mask, enable_gqa=(self.n_rep > 1))
         else:
-            if self.n_rep > 1:
-                k_attn = k_attn.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v_attn.repeat_interleave(self.n_rep, dim=1)
-            y = F.scaled_dot_product_attention(
-                q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p
-            )
+            k_attn, v_attn = k, v
+            if self.window and T == 1 and k.shape[2] > self.window:
+                k_attn = k[:, :, -self.window :]
+                v_attn = v[:, :, -self.window :]
+                attn_mask = None
+                is_causal = False
+            elif T == 1 and past_kv is not None:
+                attn_mask = None
+                is_causal = False
+            else:
+                attn_mask = local_mask if self.window else global_mask
+                is_causal = attn_mask is None
+
+            if self.n_rep > 1 and _SDPA_HAS_GQA:
+                y = F.scaled_dot_product_attention(
+                    q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p, enable_gqa=True
+                )
+            else:
+                if self.n_rep > 1:
+                    k_attn = k_attn.repeat_interleave(self.n_rep, dim=1)
+                    v_attn = v_attn.repeat_interleave(self.n_rep, dim=1)
+                y = F.scaled_dot_product_attention(
+                    q, k_attn, v_attn, attn_mask=attn_mask, is_causal=is_causal, dropout_p=drop_p
+                )
 
         if self.use_gate:
             gate = torch.sigmoid(self.g_proj(x).transpose(1, 2).unsqueeze(-1))
@@ -176,6 +216,7 @@ class Block(nn.Module):
         pos_offset: int = 0,
         global_mask: torch.Tensor | None = None,
         local_mask: torch.Tensor | None = None,
+        block_mask=None,
         v0: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
@@ -186,6 +227,7 @@ class Block(nn.Module):
             pos_offset=pos_offset,
             global_mask=global_mask,
             local_mask=local_mask,
+            block_mask=block_mask,
             v0=v0,
             past_kv=past_kv,
             use_cache=use_cache,
@@ -246,6 +288,7 @@ class Model(nn.Module):
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
         use_cache: bool = False,
         eos_token_id: int | None = None,
+        block_masks: tuple | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
         past_len = past_key_values[0][0].shape[2] if past_key_values else 0
         if pos_offset is None:
@@ -260,8 +303,10 @@ class Model(nn.Module):
         kv_len = past_len + T
         global_mask = None
         local_mask = None
+        global_bm = block_masks[0] if block_masks is not None else None
+        local_bm = block_masks[1] if block_masks is not None else None
         has_local = self.cfg.sliding_window > 0 and self.cfg.global_attention_every > 1
-        if T > 1:
+        if T > 1 and block_masks is None:
             if past_len > 0:
                 q_pos = torch.arange(past_len, kv_len, device=x.device)
                 k_pos = torch.arange(kv_len, device=x.device)
@@ -288,12 +333,14 @@ class Model(nn.Module):
         for i, layer in enumerate(self.layers):
             rope = self.rope_local if layer.local else self.rope_global
             layer_past = past_key_values[i] if past_key_values is not None else None
+            layer_bm = local_bm if layer.local else global_bm
             x, v0, present_kv = layer(
                 x,
                 rope,
                 pos_offset=pos_offset,
                 global_mask=global_mask,
                 local_mask=local_mask,
+                block_mask=layer_bm,
                 v0=v0,
                 past_kv=layer_past,
                 use_cache=use_cache,

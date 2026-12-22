@@ -8,7 +8,7 @@ import torch.optim as optim
 from config import Config
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_paths
 from data import build_eval_loader, build_loader, dropped_sources
-from model import Model
+from model import Model, build_flex_masks
 
 _ADAMW_HAS_FUSED = "fused" in inspect.signature(optim.AdamW).parameters
 
@@ -279,15 +279,14 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
-    model = Model(cfg).to(device)
-    muon, adam = build_optimizers(model, cfg)
+    raw_model = Model(cfg).to(device)
+    muon, adam = build_optimizers(raw_model, cfg)
     optimizers = (muon, adam)
     start_step = 0
     tokens_seen = 0
     ckpt_path = resume_path or getattr(cfg, "resume_path", None)
     if ckpt_path and os.path.exists(ckpt_path):
-        start_step, tokens_seen = load_checkpoint(ckpt_path, model, muon, adam, device)
-    start_tokens = tokens_seen
+        start_step, tokens_seen = load_checkpoint(ckpt_path, raw_model, muon, adam, device)
     tokens_per_step = cfg.micro_batch_size * cfg.grad_accum_steps * cfg.max_seq_len
     total_steps = max(1, cfg.total_tokens // tokens_per_step)
     latest_path, best_path, _ = stage_paths(cfg, "pretrain")
@@ -297,7 +296,17 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     metric_name = status.get("metric_name")
     if start_step >= total_steps:
         save_status(cfg, "pretrain", complete=True, step=start_step, metric_name=metric_name, latest_metric=latest_metric, best_metric=best_metric)
-        return model
+        return raw_model
+    model = raw_model
+    use_compile = device.type == "cuda" and getattr(cfg, "compile_model", True)
+    if use_compile:
+        try:
+            model = torch.compile(raw_model)
+        except Exception as exc:
+            print(f"[train] torch.compile skipped: {type(exc).__name__}: {exc}")
+            model = raw_model
+            use_compile = False
+    use_flex = use_compile
     data_iter = iter(build_loader(cfg, tok, start_tokens=tokens_seen, seed_offset=start_step))
     warmup_steps = min(cfg.warmup_steps, total_steps)
     min_ratio = cfg.min_lr / cfg.lr if cfg.lr > 0 else 1.0
@@ -311,7 +320,8 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     sample_tokens = getattr(cfg, "sample_tokens", 64)
     sample_prompt = getattr(cfg, "sample_prompt", "The")
     save_interval = getattr(cfg, "save_interval", 0)
-    start = time.time()
+    window_start = time.time()
+    window_tokens = 0
     model.train()
     for step in range(start_step + 1, total_steps + 1):
         _set_lr(optimizers, _lr_multiplier(step, total_steps, warmup_steps, min_ratio, cooldown_fraction))
@@ -334,11 +344,34 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             yb = yb.to(device, non_blocking=True)
             eos_id = getattr(tok, "eos_token_id", None)
             targets = yb.masked_fill(xb == eos_id, -100) if eos_id is not None else yb
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = model(xb, eos_token_id=eos_id)
-                raw_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
-                loss = raw_loss / cfg.grad_accum_steps
-            loss.backward()
+            block_masks = None
+            if use_flex:
+                try:
+                    block_masks = build_flex_masks(xb, cfg, eos_token_id=eos_id)
+                except Exception as exc:
+                    print(f"[train] flex_attention disabled: {type(exc).__name__}: {exc}")
+                    use_flex = False
+                    block_masks = None
+            try:
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = model(xb, eos_token_id=eos_id, block_masks=block_masks)
+                    raw_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
+                    loss = raw_loss / cfg.grad_accum_steps
+                loss.backward()
+            except Exception as exc:
+                if model is not raw_model:
+                    print(f"[train] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
+                    model = raw_model
+                    use_flex = False
+                    for opt in optimizers:
+                        opt.zero_grad(set_to_none=True)
+                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        logits = model(xb, eos_token_id=eos_id)
+                        raw_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
+                        loss = raw_loss / cfg.grad_accum_steps
+                    loss.backward()
+                else:
+                    raise
             with torch.no_grad():
                 mask = targets != -100
                 step_loss += raw_loss.item()
@@ -349,24 +382,28 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             break
         if micro_done < cfg.grad_accum_steps:
             scale = cfg.grad_accum_steps / micro_done
-            for p in model.parameters():
+            for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         for opt in optimizers:
             opt.step()
         tokens_seen += step_tokens
+        window_tokens += step_tokens
         if step == 1 or step % log_interval == 0 or step == total_steps:
-            elapsed = max(time.time() - start, 1e-9)
+            now = time.time()
+            elapsed = max(now - window_start, 1e-9)
             print(
                 f"step {step}/{total_steps} | tokens {tokens_seen}/{cfg.total_tokens} | "
                 f"loss {step_loss / micro_done:.4f} | acc {step_correct / max(1, step_tokens):.4f} | "
                 f"lr {adam.param_groups[0]['lr']:.2e} | muon_lr {muon.param_groups[0]['lr']:.2e} | "
-                f"{(tokens_seen - start_tokens) / elapsed:.0f} tok/s"
+                f"{window_tokens / elapsed:.0f} tok/s"
             )
+            window_start = now
+            window_tokens = 0
         step_metrics = {}
         if tok is not None and eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
-            val_loss, val_acc = evaluate(model, cfg, tok, device)
+            val_loss, val_acc = evaluate(raw_model, cfg, tok, device)
             ppl = math.exp(min(val_loss, 20.0)) if math.isfinite(val_loss) else float("nan")
             print(f"[eval step {step}] loss {val_loss:.4f} | ppl {ppl:.2f} | acc {val_acc:.4f}")
             if math.isfinite(val_loss):
@@ -375,20 +412,20 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                 step_metrics = {"val_loss": val_loss, "val_acc": val_acc}
                 if best_metric is None or val_loss < best_metric:
                     best_metric = val_loss
-                    save_checkpoint(best_path, step, tokens_seen, model, muon, adam, cfg, stage="pretrain", complete=False, metrics=step_metrics)
+                    save_checkpoint(best_path, step, tokens_seen, raw_model, muon, adam, cfg, stage="pretrain", complete=False, metrics=step_metrics)
         if tok is not None and sample_interval > 0 and (step % sample_interval == 0 or step == total_steps):
-            text = sample_text(model, tok, sample_prompt, sample_tokens, device)
+            text = sample_text(raw_model, tok, sample_prompt, sample_tokens, device)
             print(f"[sample step {step}] {text}")
         if phase_boundary > 0 and step == phase_boundary and phase_boundary < total_steps:
             if getattr(cfg, "reset_optimizer_at_phase", False):
-                muon, adam = build_optimizers(model, cfg)
+                muon, adam = build_optimizers(raw_model, cfg)
                 optimizers = (muon, adam)
             metrics = step_metrics or {metric_name or "train_loss": latest_metric if latest_metric is not None else step_loss / micro_done}
-            save_checkpoint(latest_path, step, tokens_seen, model, muon, adam, cfg, stage="pretrain", complete=False, metrics=metrics)
+            save_checkpoint(latest_path, step, tokens_seen, raw_model, muon, adam, cfg, stage="pretrain", complete=False, metrics=metrics)
             save_status(cfg, "pretrain", complete=False, step=step, metric_name=metric_name, latest_metric=latest_metric, best_metric=best_metric)
         elif save_interval > 0 and step % save_interval == 0 and step != total_steps:
             metrics = step_metrics or {metric_name or "train_loss": latest_metric if latest_metric is not None else step_loss / micro_done}
-            save_checkpoint(latest_path, step, tokens_seen, model, muon, adam, cfg, stage="pretrain", complete=False, metrics=metrics)
+            save_checkpoint(latest_path, step, tokens_seen, raw_model, muon, adam, cfg, stage="pretrain", complete=False, metrics=metrics)
             save_status(cfg, "pretrain", complete=False, step=step, metric_name=metric_name, latest_metric=latest_metric, best_metric=best_metric)
         if step == total_steps:
             final_loss = step_loss / micro_done
@@ -396,12 +433,12 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                 metric_name = "train_loss"
                 latest_metric = final_loss
                 best_metric = final_loss
-                save_checkpoint(best_path, step, tokens_seen, model, muon, adam, cfg, stage="pretrain", complete=False, metrics={"train_loss": final_loss})
+                save_checkpoint(best_path, step, tokens_seen, raw_model, muon, adam, cfg, stage="pretrain", complete=False, metrics={"train_loss": final_loss})
             elif latest_metric is None:
                 latest_metric = best_metric
             metrics = step_metrics or {metric_name: latest_metric}
-            save_checkpoint(latest_path, step, tokens_seen, model, muon, adam, cfg, stage="pretrain", complete=True, metrics=metrics)
+            save_checkpoint(latest_path, step, tokens_seen, raw_model, muon, adam, cfg, stage="pretrain", complete=True, metrics=metrics)
             save_status(cfg, "pretrain", complete=True, step=step, metric_name=metric_name, latest_metric=latest_metric, best_metric=best_metric)
     if dropped_sources:
         print(f"dropped sources: {dropped_sources}")
-    return model
+    return raw_model
