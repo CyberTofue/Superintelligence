@@ -1,4 +1,4 @@
-"""Supervised fine-tuning on GSM8K with chat-template formatting and prompt-token loss masking."""
+"""Supervised fine-tuning stage for GSM8K with chat formatting and prompt-token loss masking."""
 
 import os
 import re
