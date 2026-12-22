@@ -1,8 +1,11 @@
+from __future__ import annotations
 import math
+from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from config import Config
+if TYPE_CHECKING:
+    from config import Config
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):

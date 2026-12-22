@@ -4,7 +4,7 @@ import time
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_paths
+from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from model import Model
 from train import _lr_multiplier, load_model_checkpoint
@@ -108,6 +108,12 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     status = read_status(cfg, "sft")
     best_loss = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
     loader = iter(_sft_batches(cfg, tok))
+    for _ in range(start_step * cfg.grad_accum_steps):
+        try:
+            next(loader)
+        except StopIteration:
+            loader = iter(_sft_batches(cfg, tok))
+            next(loader)
     model.train()
     start = time.time()
     for step in range(start_step + 1, total_steps + 1):
@@ -178,5 +184,5 @@ if __name__ == "__main__":
     import sys
     from tokenizer import load_tokenizer
     cfg = Config()
-    checkpoint = sys.argv[1] if len(sys.argv) > 1 else cfg.resume_path
+    checkpoint = sys.argv[1] if len(sys.argv) > 1 else (stage_handoff_path(cfg, "pretrain") if os.path.exists(cfg.pretrain_output) else cfg.resume_path)
     train_sft(cfg, load_tokenizer(), checkpoint=checkpoint)

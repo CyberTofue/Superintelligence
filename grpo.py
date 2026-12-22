@@ -141,6 +141,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     for p in ref_model.parameters():
         p.requires_grad_(False)
     total_steps = max(1, cfg.grpo_steps)
+    if start_step >= total_steps:
+        return model
     warmup_steps = min(cfg.grpo_warmup_steps, total_steps)
     min_ratio = cfg.grpo_min_lr / cfg.grpo_lr if cfg.grpo_lr > 0 else 1.0
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -150,6 +152,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             next(prompt_iter)
         except StopIteration:
             prompt_iter = iter(_prompt_stream(cfg))
+            next(prompt_iter)
     max_prompt = max(1, cfg.max_seq_len - cfg.grpo_max_new_tokens)
     save_interval = getattr(cfg, "grpo_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "grpo")
@@ -246,7 +249,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
 
 if __name__ == "__main__":
     import sys
+    from checkpoints import stage_handoff_path
     from tokenizer import load_tokenizer
     cfg = Config()
-    checkpoint = sys.argv[1] if len(sys.argv) > 1 else (cfg.sft_output if os.path.exists(cfg.sft_output) else cfg.resume_path)
+    checkpoint = sys.argv[1] if len(sys.argv) > 1 else (stage_handoff_path(cfg, "sft") if os.path.exists(cfg.sft_output) else cfg.resume_path)
     train_grpo(cfg, load_tokenizer(), checkpoint=checkpoint)
