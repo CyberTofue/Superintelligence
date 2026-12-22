@@ -1,4 +1,4 @@
-"""Pretraining loop with hybrid Muon and AdamW optimization, evaluation, sampling, and resumable checkpoints."""
+"""Pretraining engine with Muon and AdamW optimization, evaluation, sampling, and resumable checkpoints."""
 
 import math
 import os
