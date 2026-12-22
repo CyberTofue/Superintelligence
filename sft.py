@@ -6,7 +6,6 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
-from data import _shuffle_stream
 from model import Model
 from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
@@ -40,10 +39,12 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    base_ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
     epoch = 0
     while True:
-        ds = load_dataset("openai/gsm8k", name="main", split="train", streaming=True)
-        ds = _shuffle_stream(ds, seed=cfg.seed + seed_offset + epoch, buffer_size=1000)
+        ds = base_ds.shuffle(seed=cfg.seed + seed_offset + epoch)
         epoch += 1
         buf_ids, buf_labels = [], []
         for ex in ds:
@@ -200,4 +201,4 @@ if __name__ == "__main__":
         latest_sft, _, _ = stage_paths(cfg, "sft")
         handoff = stage_handoff_path(cfg, "pretrain")
         checkpoint = latest_sft if os.path.exists(latest_sft) else (handoff if os.path.exists(handoff) else cfg.resume_path)
-    train_sft(cfg, load_tokenizer(max_vocab=cfg.vocab_size), checkpoint=checkpoint)
+    train_sft(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)

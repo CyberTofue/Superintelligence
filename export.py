@@ -236,7 +236,7 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
     if save_tokenizer:
         try:
             from tokenizer import load_tokenizer
-            load_tokenizer(tokenizer_name).save_pretrained(output_dir)
+            load_tokenizer(tokenizer_name, data_dir=merged["data_dir"]).save_pretrained(output_dir)
         except Exception as exc:
             print(f"[export] warning: tokenizer save failed: {exc}")
             with open(os.path.join(output_dir, "TOKENIZER.txt"), "w", encoding="utf-8") as f:

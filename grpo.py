@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
-from data import _shuffle_stream
+from data import Source, stream_source
 from model import Model
 from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
@@ -94,9 +94,14 @@ def extract_answer(text: str) -> str | None:
     return None
 
 
+_OPENMATH_SOURCE = Source("openmath_cot", "nvidia/OpenMathReasoning", None, "cot", ("problem", "expected_answer"))
+
+
 def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
-    ds = load_dataset("openai/gsm8k", name="main", split="train", streaming=True)
-    ds = _shuffle_stream(ds, seed=cfg.seed + seed_offset, buffer_size=1000)
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+    ds = ds.shuffle(seed=cfg.seed + seed_offset)
     for ex in ds:
         ans = extract_answer(ex["answer"])
         if ans is not None:
@@ -104,10 +109,12 @@ def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
 
 
 def _math_prompts(cfg: Config, seed_offset: int = 0):
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
     streams = {}
     for i, name in enumerate(MATH_CONFIGS):
-        ds = load_dataset("EleutherAI/hendrycks_math", name=name, split="train", streaming=True)
-        streams[name] = iter(_shuffle_stream(ds, seed=cfg.seed + seed_offset + i, buffer_size=500))
+        ds = load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir)
+        streams[name] = iter(ds.shuffle(seed=cfg.seed + seed_offset + i))
     alive = set(streams)
     while alive:
         for name in sorted(alive):
@@ -122,9 +129,7 @@ def _math_prompts(cfg: Config, seed_offset: int = 0):
 
 
 def _openmath_prompts(cfg: Config, seed_offset: int = 0):
-    ds = load_dataset("nvidia/OpenMathReasoning", split="cot", streaming=True)
-    ds = _shuffle_stream(ds, seed=cfg.seed + seed_offset, buffer_size=256)
-    for ex in ds:
+    for ex in stream_source(_OPENMATH_SOURCE, seed=cfg.seed + seed_offset, buffer_size=256, data_dir=cfg.data_dir):
         problem = ex.get("problem")
         ans = _normalize_answer(ex.get("expected_answer"))
         if problem and ans is not None:
@@ -132,10 +137,12 @@ def _openmath_prompts(cfg: Config, seed_offset: int = 0):
 
 
 def _arc_prompts(cfg: Config, seed_offset: int = 0):
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
     streams = {}
     for i, name in enumerate(("ARC-Challenge", "ARC-Easy")):
-        ds = load_dataset("allenai/ai2_arc", name=name, split="train", streaming=True)
-        streams[name] = iter(_shuffle_stream(ds, seed=cfg.seed + seed_offset + i, buffer_size=1000))
+        ds = load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir)
+        streams[name] = iter(ds.shuffle(seed=cfg.seed + seed_offset + i))
     alive = set(streams)
     while alive:
         for name in sorted(alive):
@@ -438,4 +445,4 @@ if __name__ == "__main__":
         latest_grpo, _, _ = stage_paths(cfg, "grpo")
         handoff = stage_handoff_path(cfg, "sft")
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else (handoff if os.path.exists(handoff) else cfg.resume_path)
-    train_grpo(cfg, load_tokenizer(max_vocab=cfg.vocab_size), checkpoint=checkpoint)
+    train_grpo(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)

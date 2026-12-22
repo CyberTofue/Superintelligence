@@ -19,7 +19,7 @@ def main():
     start = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cfg = Config()
-    tokenizer = load_tokenizer(max_vocab=cfg.vocab_size)
+    tokenizer = load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir)
     n_params = _param_count(cfg)
 
     print(f"Initialized: {(time.time() - start) * 1000:.2f} ms | device: {device} | params: {n_params / 1e6:.2f}M")

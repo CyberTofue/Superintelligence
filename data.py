@@ -1,5 +1,6 @@
 from __future__ import annotations
 import itertools
+import json
 import os
 import random
 import time
@@ -110,6 +111,25 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
     key = (source.name, os.path.abspath(meta_dir))
     if key in _RESOLVED_FILES:
         return _RESOLVED_FILES[key]
+    os.makedirs(meta_dir, exist_ok=True)
+    manifest_path = os.path.join(meta_dir, f"{source.name}.json")
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if (
+                isinstance(cached, dict)
+                and cached.get("path") == source.path
+                and cached.get("config") == source.config
+                and cached.get("split") == source.split
+                and cached.get("files")
+                and cached.get("builder")
+            ):
+                result = (list(cached["files"]), str(cached["builder"]))
+                _RESOLVED_FILES[key] = result
+                return result
+        except Exception:
+            pass
     if source.builder:
         builder = load_dataset_builder(source.builder, data_files={source.split: source.path}, cache_dir=meta_dir)
     else:
@@ -123,6 +143,19 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
     detected_builder = source.builder or getattr(builder, "name", None)
     if detected_builder not in ("parquet", "json", "arrow", "csv", "text"):
         detected_builder = "parquet" if files[0].split("?")[0].endswith(".parquet") else "json"
+    tmp_path = f"{manifest_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "path": source.path,
+                "config": source.config,
+                "split": source.split,
+                "builder": detected_builder,
+                "files": files,
+            },
+            f,
+        )
+    os.replace(tmp_path, manifest_path)
     _RESOLVED_FILES[key] = (files, detected_builder)
     return files, detected_builder
 
@@ -134,7 +167,7 @@ def _shuffle_stream(ds, *, seed: int, buffer_size: int):
         return ds.shuffle(seed=seed, buffer_size=buffer_size)
 
 
-def _stream(source: Source, *, seed: int = 0, buffer_size: int = 1000, data_dir: str = "data") -> Iterator[str]:
+def stream_source(source: Source, *, seed: int = 0, buffer_size: int = 1000, data_dir: str = "data") -> Iterator[dict]:
     files, builder = _source_files(source, data_dir)
     cache_dir = os.path.join(data_dir, "cache")
     os.makedirs(cache_dir, exist_ok=True)
@@ -154,7 +187,11 @@ def _stream(source: Source, *, seed: int = 0, buffer_size: int = 1000, data_dir:
         **kwargs,
     )
     ds = _shuffle_stream(ds, seed=seed, buffer_size=buffer_size)
-    for example in ds:
+    yield from ds
+
+
+def _stream(source: Source, *, seed: int = 0, buffer_size: int = 1000, data_dir: str = "data") -> Iterator[str]:
+    for example in stream_source(source, seed=seed, buffer_size=buffer_size, data_dir=data_dir):
         text = _extract(example, source.text_keys)
         if text:
             yield text
