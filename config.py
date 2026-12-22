@@ -35,6 +35,7 @@ class Config:
     muon_weight_decay: float = 0.1
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.1
+    phase1_fraction: float = 0.7
     total_tokens: int = 20_000_000_000
 
     log_interval: int = 10

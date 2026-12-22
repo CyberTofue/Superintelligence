@@ -51,29 +51,31 @@ SOURCES: dict[str, Source] = {
 EVAL_SOURCE = Source("wikitext_val", "Salesforce/wikitext", "wikitext-103-raw-v1", "validation", ("text",))
 
 PHASE_1: dict[str, float] = {
-    "fineweb_edu": 0.6375,
-    "code_reasoning": 0.1066,
-    "openwebmath": 0.0693,
-    "arxiv": 0.0636,
-    "wiki": 0.0503,
-    "stackexchange": 0.0503,
-    "algebraic": 0.0225,
+    "fineweb_edu": 0.55,
+    "cosmopedia": 0.12,
+    "finemath": 0.08,
+    "code_reasoning": 0.06,
+    "openwebmath": 0.05,
+    "wiki": 0.05,
+    "stackexchange": 0.04,
+    "arxiv": 0.025,
+    "algebraic": 0.025,
 }
 
 PHASE_2: dict[str, float] = {
-    "fineweb_edu": 0.5483,
-    "openwebmath": 0.2333,
-    "finemath": 0.0801,
-    "natural_reasoning": 0.0318,
-    "nemotron_math": 0.0301,
-    "cosmopedia": 0.0270,
-    "arxiv": 0.0132,
-    "algebraic": 0.0126,
-    "stackexchange": 0.0086,
-    "nemotron_code": 0.0072,
-    "code_reasoning": 0.0052,
-    "wiki": 0.0014,
-    "nemotron_science": 0.0003,
+    "fineweb_edu": 0.34,
+    "finemath": 0.18,
+    "openwebmath": 0.08,
+    "cosmopedia": 0.08,
+    "natural_reasoning": 0.07,
+    "nemotron_math": 0.07,
+    "nemotron_code": 0.05,
+    "code_reasoning": 0.04,
+    "nemotron_science": 0.03,
+    "stackexchange": 0.02,
+    "algebraic": 0.02,
+    "arxiv": 0.01,
+    "wiki": 0.01,
 }
 
 
@@ -313,11 +315,12 @@ class PhaseLoader(torch.utils.data.IterableDataset):
         self.seed_offset = int(seed_offset)
 
     def __iter__(self):
-        half = self.cfg.total_tokens // 2
+        p1_frac = min(1.0, max(0.0, float(getattr(self.cfg, "phase1_fraction", 0.7))))
+        p1_budget = int(self.cfg.total_tokens * p1_frac)
         dropped_sources.clear()
         phases = (
-            (1, PHASE_1, half, 1),
-            (2, PHASE_2, self.cfg.total_tokens - half, 2),
+            (1, PHASE_1, p1_budget, 1),
+            (2, PHASE_2, self.cfg.total_tokens - p1_budget, 2),
         )
         skipped = self.start_tokens
         for idx, phase, budget, phase_seed in phases:

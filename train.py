@@ -302,7 +302,8 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     warmup_steps = min(cfg.warmup_steps, total_steps)
     min_ratio = cfg.min_lr / cfg.lr if cfg.lr > 0 else 1.0
     cooldown_fraction = getattr(cfg, "cooldown_fraction", 0.0)
-    phase_boundary = total_steps // 2
+    phase1_fraction = min(1.0, max(0.0, float(getattr(cfg, "phase1_fraction", 0.7))))
+    phase_boundary = int(total_steps * phase1_fraction)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     log_interval = getattr(cfg, "log_interval", 10)
     eval_interval = getattr(cfg, "eval_interval", 0)
