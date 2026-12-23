@@ -36,11 +36,16 @@ A frontier 70M-class reasoning language model and full training stack built from
 
 ## Quickstart
 
-Clone the repository and install dependencies (use a CUDA-enabled PyTorch build for GPU training):
+Clone the repository:
 
 ```bash
 git clone https://github.com/CyberTofue/Superintelligence.git
 cd Superintelligence
+```
+
+Install dependencies (use a CUDA-enabled PyTorch build for GPU training):
+
+```bash
 python -m pip install torch datasets transformers safetensors
 ```
 
