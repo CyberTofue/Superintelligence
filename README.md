@@ -41,8 +41,8 @@ Superintelligence 1 is the first model in the Superintelligence ecosystem, with 
 Clone the repository:
 
 ```bash
-git clone https://github.com/CyberTofue/Superintelligence.git
-cd Superintelligence
+git clone https://github.com/CyberTofue/Superintelligence-1.git
+cd Superintelligence-1
 ```
 
 Install dependencies (use a CUDA-enabled PyTorch build for GPU training):
