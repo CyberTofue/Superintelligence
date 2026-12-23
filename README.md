@@ -1,6 +1,8 @@
-﻿# Superintelligence
+﻿# Superintelligence v1
 
-A frontier 70M-class reasoning language model and full training stack built from scratch in PyTorch.
+The first release in the **Superintelligence** ecosystem — a frontier 70M-class reasoning language model and full training stack built from scratch in PyTorch.
+
+`v1` (72.9M) is the starting foundation of a progressive scaling line (`Superintelligence 1 → 2 → 3 → 4`, spanning 70M, 150M, 350M, and 1B+ reasoning models).
 
 ## Architecture
 
