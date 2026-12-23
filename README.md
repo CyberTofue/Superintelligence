@@ -36,11 +36,15 @@ A frontier 70M-class reasoning language model and full training stack built from
 
 ## Quickstart
 
-Install dependencies (use a CUDA-enabled PyTorch build for GPU training):
+Clone the repository and install dependencies (use a CUDA-enabled PyTorch build for GPU training):
 
 ```bash
+git clone https://github.com/CyberTofue/Superintelligence.git
+cd Superintelligence
 python -m pip install torch datasets transformers safetensors
 ```
+
+Optional: set `HF_TOKEN` for higher Hugging Face Hub rate limits and faster dataset downloads.
 
 Run from the project root:
 
