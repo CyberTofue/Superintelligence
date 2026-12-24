@@ -9,7 +9,7 @@
 <h1 align="center">Superintelligence 1</h1>
 
 <p align="center">
-  72.9M frontier reasoning language model.
+  72.9M SOTA frontier reasoning language model.
 </p>
 
 <p align="center">
