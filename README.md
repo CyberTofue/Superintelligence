@@ -1,6 +1,6 @@
 ﻿# Superintelligence 1
 
-A 72.9M reasoning language model and full training stack built from scratch in PyTorch.
+A 72.9M reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
 
 Superintelligence 1 is the first model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
 
