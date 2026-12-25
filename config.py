@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+
 @dataclass
 class Config:
 
@@ -20,6 +21,7 @@ class Config:
     sandwich_norm: bool = True
     value_residual: bool = True
     gated_attention: bool = True
+    attn_res_blocks: int = 5
 
     dropout: float = 0.0
     weight_decay: float = 0.1
@@ -33,6 +35,10 @@ class Config:
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
     muon_weight_decay: float = 0.1
+    muon_cautious_wd: bool = True
+    muon_ortho: str = "polar_switch"
+    muon_normuon: bool = True
+    muon_beta2: float = 0.95
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.1
     phase1_fraction: float = 0.7
@@ -55,39 +61,53 @@ class Config:
     pretrain_output: str = "checkpoints/pretrain/latest.pt"
     resume_path: str | None = None
 
-    sft_steps: int = 400
+    sft_steps: int = 1000
     sft_lr: float = 1e-4
     sft_min_lr: float = 1e-5
-    sft_warmup_steps: int = 40
-    sft_eval_interval: int = 50
+    sft_warmup_steps: int = 80
+    sft_eval_interval: int = 100
     sft_eval_steps: int = 8
-    sft_save_interval: int = 50
-    sft_gsm8k_weight: float = 0.35
-    sft_math_weight: float = 0.25
-    sft_openmath_weight: float = 0.25
-    sft_arc_weight: float = 0.15
+    sft_save_interval: int = 100
+    sft_none_fraction: float = 0.15
+    sft_low_max_tokens: int = 160
+    sft_medium_max_tokens: int = 512
+    sft_high_max_tokens: int = 1280
+    sft_gsm8k_weight: float = 0.18
+    sft_math_weight: float = 0.16
+    sft_openmath_weight: float = 0.18
+    sft_opencode_weight: float = 0.13
+    sft_science_weight: float = 0.08
+    sft_arc_weight: float = 0.09
+    sft_chat_weight: float = 0.18
     sft_output: str = "checkpoints/sft/latest.pt"
 
-    grpo_steps: int = 200
+    grpo_steps: int = 1000
     grpo_prompts_per_step: int = 4
     grpo_group_size: int = 8
     grpo_lr: float = 1e-5
     grpo_min_lr: float = 1e-6
-    grpo_warmup_steps: int = 20
+    grpo_warmup_steps: int = 50
     grpo_kl_coef: float = 0.01
     grpo_clip_eps: float = 0.2
     grpo_clip_eps_high: float = 0.28
+    grpo_loss_type: str = "sapo"
+    grpo_tau_pos: float = 1.0
+    grpo_tau_neg: float = 1.05
     grpo_format_reward: float = 0.1
-    grpo_max_new_tokens: int = 256
+    grpo_budget_penalty: float = 0.25
+    grpo_low_budget: int = 160
+    grpo_medium_budget: int = 384
+    grpo_high_budget: int = 768
+    grpo_max_new_tokens: int = 512
     grpo_temperature: float = 0.8
     grpo_max_resample_factor: int = 4
-    grpo_eval_interval: int = 25
+    grpo_eval_interval: int = 100
     grpo_eval_samples: int = 32
     grpo_gsm8k_weight: float = 0.4
     grpo_math_weight: float = 0.25
     grpo_openmath_weight: float = 0.15
     grpo_arc_weight: float = 0.2
-    grpo_save_interval: int = 25
+    grpo_save_interval: int = 100
     grpo_output: str = "checkpoints/grpo/latest.pt"
 
     seed: int = 1337

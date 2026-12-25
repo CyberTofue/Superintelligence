@@ -26,33 +26,43 @@
 
 ## Architecture
 
-- 72.9M parameter deep-and-thin decoder-only transformer (20 layers, d_model 512, 8Q/2KV GQA)
-- Sandwich RMSNorm (pre- and post-sublayer), SwiGLU, and tied embeddings
+- 72.9M parameter deep-and-thin decoder-only transformer (20 layers, d_model 512, 8Q/2KV GQA, 2048 context)
+- Block Attention Residuals (Block AttnRes across 5 depth blocks) replacing fixed residual addition with learned depth-wise softmax attention
+- Sandwich RMSNorm (pre- and post-sublayer), SwiGLU (d_ff 1408), and tied embeddings
 - Dual-base shared RoPE (theta 10k local / 100k global)
 - Grouped-query attention with QK normalization, Value Residual connections, and head-specific Gated Attention
-- Hybrid sliding-window (1024) and global attention (every 4th layer, including final layer) with intra-document causal masking during packed pretraining
+- Hybrid sliding-window (1024) and global attention (every 4th layer, including final layer) with fused intra-document FlexAttention masking
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
-- Moonlight-scaled Muon (with decoupled weight decay) + AdamW and a WSD schedule
+- NorMuon (neuron-wise normalized) with Polar Switch (PS2-55) orthogonalization and Cautious Weight Decay + fused AdamW, `1-sqrt` WSD schedule, and native multi-GPU DDP (`torchrun`) support
 
 ## Training Pipeline
 
-1. **Pretraining**: two-phase streamed, weighted mixture of general, math, code, and reasoning data with local `data/` caching, intra-document attention and boundary loss masking, and instant resume.
-2. **Supervised Fine-Tuning**: multi-domain reasoning SFT (GSM8K, Hendrycks MATH, OpenMathReasoning CoT, AI2 ARC) in a unified `\boxed{}` format with prompt loss masking and held-out validation checkpointing.
-3. **Reasoning RL**: Dr. GRPO + DAPO (unbiased zero-mean advantages, global token-level loss, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts, accuracy + format rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+1. **Pretraining**: 20B tokens across a 70/30 two-phase curriculum of general, educational, raw code, math, and reasoning data with local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
+2. **Supervised Fine-Tuning**: 7-source all-domain effort-bucketed CoT and chat distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC, plus Llama-Nemotron Chat and multi-turn SmolTalk2) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with per-turn assistant loss masking and held-out validation checkpointing.
+3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, unbiased zero-mean advantages, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+
+## Reasoning Effort Levels
+
+Control reasoning depth at inference time via the system prompt:
+
+- `Reasoning effort: none` (direct final answer with empty `<think></think>`)
+- `Reasoning effort: low` (concise reasoning)
+- `Reasoning effort: medium` (balanced step-by-step reasoning)
+- `Reasoning effort: high` (extended multi-step reasoning)
 
 ## Project Structure
 
 | File | Purpose |
 |---|---|
-| `main.py` | Entry point and automatic stage orchestration |
-| `config.py` | Model, optimizer, and training configuration |
+| `main.py` | Entry point, DDP setup, and automatic stage orchestration |
+| `config.py` | Model, optimizer, effort-budget, and training configuration |
 | `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
-| `data.py` | Streaming data mixture, local caching, and validation loader |
-| `model.py` | Transformer architecture |
-| `train.py` | Pretraining, optimization, evaluation, and sampling |
-| `sft.py` | Multi-domain reasoning supervised fine-tuning |
-| `grpo.py` | Dr. GRPO + DAPO reasoning post-training |
+| `data.py` | Streaming data mixture, local caching, prefetching, and validation loader |
+| `model.py` | Transformer architecture with Block AttnRes, FlexAttention, and KV cache |
+| `train.py` | Single-GPU / DDP pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, eval, and sampling |
+| `sft.py` | 7-source effort-bucketed math/code/science CoT and multi-turn chat SFT |
+| `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export |
 
@@ -73,10 +83,16 @@ python -m pip install torch datasets transformers safetensors
 
 Optional: set `HF_TOKEN` for higher Hugging Face Hub rate limits and faster dataset downloads.
 
-Run from the project root:
+Run on a single GPU:
 
 ```bash
 python main.py
+```
+
+Run multi-GPU pretraining with DDP:
+
+```bash
+torchrun --nproc_per_node=8 main.py
 ```
 
 All downloaded datasets, stream caches, manifests, and tokenizer files are stored under `data/` and reused across runs.

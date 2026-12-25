@@ -31,17 +31,33 @@ class Source:
     gated: bool = False
     builder: str | None = None
     columns: tuple[str, ...] | None = None
+    exclude_files: tuple[str, ...] = ()
 
 
 SOURCES: dict[str, Source] = {
     "fineweb_edu": Source("fineweb_edu", "HuggingFaceFW/fineweb-edu", "sample-100BT", "train", ("text",)),
+    "stackv2_edu": Source("stackv2_edu", "common-pile/stackv2_edu_filtered", None, "train", ("text",)),
     "openwebmath": Source("openwebmath", "open-web-math/open-web-math", None, "train", ("text",)),
     "code_reasoning": Source("code_reasoning", "nvidia/OpenCodeReasoning", "split_0", "split_0", ("input", "output")),
     "arxiv": Source("arxiv", "hf://datasets/common-pile/arxiv_papers_filtered/arxiv-papers-*.json.gz", None, "train", ("text",), builder="json"),
     "wiki": Source("wiki", "allenai/dolmino-mix-1124", "wiki", "train", ("text",)),
     "stackexchange": Source("stackexchange", "allenai/dolmino-mix-1124", "stackexchange", "train", ("text",)),
     "pes2o": Source("pes2o", "allenai/dolmino-mix-1124", "pes2o", "train", ("text",)),
-    "algebraic": Source("algebraic", "typeof/algebraic-stack", None, "train", ("text",), columns=("text",)),
+    "algebraic": Source(
+        "algebraic",
+        "typeof/algebraic-stack",
+        None,
+        "train",
+        ("text",),
+        columns=("text",),
+        exclude_files=(
+            "github-MATLAB-train-0001.parquet",
+            "github-MATLAB-train-0002.parquet",
+            "github-MATLAB-train-0003.parquet",
+            "github-coq-train-0001.parquet",
+            "github-coq-train-0002.parquet",
+        ),
+    ),
     "finemath": Source("finemath", "HuggingFaceTB/finemath", "finemath-3plus", "train", ("text",)),
     "natural_reasoning": Source("natural_reasoning", "facebook/natural_reasoning", None, "train", ("question", "reference_answer", "responses")),
     "cosmopedia": Source("cosmopedia", "HuggingFaceTB/cosmopedia", "web_samples_v2", "train", ("text",)),
@@ -53,31 +69,35 @@ SOURCES: dict[str, Source] = {
 EVAL_SOURCE = Source("wikitext_val", "Salesforce/wikitext", "wikitext-103-raw-v1", "validation", ("text",))
 
 PHASE_1: dict[str, float] = {
-    "fineweb_edu": 0.55,
-    "cosmopedia": 0.12,
+    "fineweb_edu": 0.50,
+    "cosmopedia": 0.10,
+    "stackv2_edu": 0.10,
     "finemath": 0.08,
-    "code_reasoning": 0.06,
     "openwebmath": 0.05,
-    "wiki": 0.05,
+    "wiki": 0.04,
     "stackexchange": 0.04,
-    "arxiv": 0.025,
-    "algebraic": 0.025,
+    "pes2o": 0.03,
+    "arxiv": 0.02,
+    "algebraic": 0.02,
+    "code_reasoning": 0.02,
 }
 
 PHASE_2: dict[str, float] = {
-    "fineweb_edu": 0.34,
+    "fineweb_edu": 0.30,
     "finemath": 0.18,
     "openwebmath": 0.08,
-    "cosmopedia": 0.08,
+    "cosmopedia": 0.07,
+    "stackv2_edu": 0.06,
     "natural_reasoning": 0.07,
     "nemotron_math": 0.07,
     "nemotron_code": 0.05,
     "code_reasoning": 0.04,
     "nemotron_science": 0.03,
-    "stackexchange": 0.02,
-    "algebraic": 0.02,
-    "arxiv": 0.01,
-    "wiki": 0.01,
+    "pes2o": 0.015,
+    "stackexchange": 0.015,
+    "algebraic": 0.01,
+    "arxiv": 0.005,
+    "wiki": 0.005,
 }
 
 
@@ -128,6 +148,7 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
                 and cached.get("split") == source.split
                 and cached.get("files")
                 and cached.get("builder")
+                and not any(ex in p for p in cached["files"] for ex in source.exclude_files)
             ):
                 result = (list(cached["files"]), str(cached["builder"]))
                 _RESOLVED_FILES[key] = result
@@ -142,6 +163,8 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
     if isinstance(files, dict):
         files = files.get(source.split)
     files = list(files or [])
+    if source.exclude_files:
+        files = [f for f in files if not any(ex in f for ex in source.exclude_files)]
     if not files:
         raise ValueError(f"no data files found for {source.name}")
     detected_builder = source.builder or getattr(builder, "name", None)

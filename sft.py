@@ -8,10 +8,11 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
-from data import Source, stream_source
+from data import Source, _as_text, stream_source
 from model import Model
 from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
+EFFORT_LEVELS = ("none", "low", "medium", "high")
 _SFT_MATH_CONFIGS = (
     "algebra",
     "counting_and_probability",
@@ -28,24 +29,128 @@ _SFT_OPENMATH_SOURCE = Source(
     "cot",
     ("problem", "generated_solution", "expected_answer"),
 )
+_SFT_OPENCODE_SOURCE = Source(
+    "opencode_sft",
+    "nvidia/OpenCodeReasoning",
+    "split_0",
+    "split_0",
+    ("input", "output"),
+)
+_SFT_SCIENCE_SOURCE = Source(
+    "nemotron_science_sft",
+    "nvidia/Llama-Nemotron-Post-Training-Dataset",
+    "SFT",
+    "science",
+    ("input", "output"),
+)
+_SFT_CHAT_NEMOTRON_SOURCE = Source(
+    "nemotron_chat_sft",
+    "nvidia/Llama-Nemotron-Post-Training-Dataset",
+    "SFT",
+    "chat",
+    ("input", "output"),
+)
+_SFT_SMOLTALK2_MAGPIE_SOURCE = Source(
+    "smoltalk2_magpie_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smoltalk_smollm3_smol_magpie_ultra_no_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_EVERYDAY_SOURCE = Source(
+    "smoltalk2_everyday_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smoltalk_smollm3_everyday_conversations_no_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_EVERYDAY_THINK_SOURCE = Source(
+    "smoltalk2_everyday_think_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smoltalk_everyday_convs_reasoning_Qwen3_32B_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_MT_IF_THINK_SOURCE = Source(
+    "smoltalk2_mt_if_think_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "multi_turn_reasoning_if_think",
+    ("messages",),
+)
 
 
-def _clean_answer(answer: str) -> str:
+def effort_system_prompt(effort: str) -> str:
+    return f"Reasoning effort: {effort}"
+
+
+def _extract_boxed_raw(text: str) -> str | None:
+    idx = text.rfind("\\boxed{")
+    while idx != -1:
+        start = idx + len("\\boxed{")
+        depth = 0
+        for j in range(start, len(text)):
+            ch = text[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 0:
+                    return text[start:j].strip()
+                depth -= 1
+        idx = text.rfind("\\boxed{", 0, idx)
+    return None
+
+
+def _strip_think_tags(text: str) -> str:
+    return text.replace("<think>", "").replace("</think>", "").strip()
+
+
+def _split_think_and_answer(output: str) -> tuple[str, str]:
+    text = output.strip()
+    open_idx = text.find("<think>")
+    close_idx = text.find("</think>")
+    if open_idx != -1 and close_idx > open_idx:
+        reasoning = text[open_idx + len("<think>") : close_idx].strip()
+        answer = text[close_idx + len("</think>") :].strip()
+        if answer:
+            return reasoning, answer
+    return "", _strip_think_tags(text)
+
+
+def _split_gsm8k(answer: str) -> tuple[str, str] | None:
     cleaned = re.sub(r"<<[^>]*>>", "", answer).strip()
     match = re.search(r"####\s*([^\n]+)", cleaned)
-    if match:
-        body = cleaned[: match.start()].strip()
-        final = match.group(1).strip()
-        return f"{body}\n\n\\boxed{{{final}}}" if body else f"\\boxed{{{final}}}"
-    return cleaned
-
-
-def _format_gsm8k_pair(ex: dict) -> tuple[str, str] | None:
-    q = (ex.get("question") or "").strip()
-    a = _clean_answer(ex.get("answer") or "")
-    if not q or not a:
+    if not match:
         return None
-    return f"{q}\n\nPut your final answer inside \\boxed{{}}.", a
+    body = _strip_think_tags(cleaned[: match.start()])
+    final = match.group(1).strip()
+    if not final:
+        return None
+    return body, f"\\boxed{{{final}}}"
+
+
+def _split_boxed_solution(solution: str, expected: str | None = None) -> tuple[str, str] | None:
+    text = _strip_think_tags(solution)
+    final = _extract_boxed_raw(text) or ((expected or "").strip() or None)
+    if not final:
+        return None
+    return text, f"\\boxed{{{final}}}"
+
+
+def _classify_effort(reasoning_tokens: int, cfg: Config) -> str | None:
+    if reasoning_tokens <= getattr(cfg, "sft_low_max_tokens", 256):
+        return "low"
+    if reasoning_tokens <= getattr(cfg, "sft_medium_max_tokens", 1024):
+        return "medium"
+    if reasoning_tokens <= getattr(cfg, "sft_high_max_tokens", 4096):
+        return "high"
+    return None
+
+
+def _build_effort_reply(reasoning: str, final_body: str, effort: str) -> str:
+    if effort == "none" or not reasoning:
+        return f"<think></think>\n\n{final_body}"
+    return f"<think>\n{reasoning}\n</think>\n\n{final_body}"
 
 
 def _gsm8k_sft_stream(cfg: Config, seed_offset: int = 0):
@@ -55,9 +160,10 @@ def _gsm8k_sft_stream(cfg: Config, seed_offset: int = 0):
     epoch = 0
     while True:
         for ex in base_ds.shuffle(seed=cfg.seed + seed_offset + epoch):
-            pair = _format_gsm8k_pair(ex)
-            if pair is not None:
-                yield pair
+            q = (ex.get("question") or "").strip()
+            split = _split_gsm8k(ex.get("answer") or "")
+            if q and split is not None:
+                yield f"{q}\n\nPut your final answer inside \\boxed{{}}.", split[0], split[1]
         epoch += 1
 
 
@@ -80,9 +186,9 @@ def _math_sft_stream(cfg: Config, seed_offset: int = 0):
                     alive.remove(idx)
                     continue
                 prob = (ex.get("problem") or "").strip()
-                sol = (ex.get("solution") or "").strip()
-                if prob and sol:
-                    yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", sol
+                split = _split_boxed_solution(ex.get("solution") or "")
+                if prob and split is not None:
+                    yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", split[0], split[1]
         epoch += 1
 
 
@@ -94,12 +200,49 @@ def _openmath_sft_stream(cfg: Config, seed_offset: int = 0):
             prob = (ex.get("problem") or "").strip()
             sol = (ex.get("generated_solution") or "").strip()
             ans = (ex.get("expected_answer") or "").strip()
-            if not prob or not sol:
+            split = _split_boxed_solution(sol, expected=ans)
+            if not prob or split is None:
                 continue
-            if ans and "\\boxed{" not in sol:
-                sol = f"{sol}\n\n\\boxed{{{ans}}}"
             yielded = True
-            yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", sol
+            yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", split[0], split[1]
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _opencode_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_OPENCODE_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            prompt = _as_text(ex.get("input"))
+            output = _as_text(ex.get("output"))
+            if not prompt or not output:
+                continue
+            reasoning, answer = _split_think_and_answer(output)
+            if not answer:
+                continue
+            yielded = True
+            yield prompt, reasoning, answer
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _science_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_SCIENCE_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            prompt = _as_text(ex.get("input"))
+            output = _as_text(ex.get("output"))
+            if not prompt or not output:
+                continue
+            reasoning, answer = _split_think_and_answer(output)
+            if not answer:
+                continue
+            yielded = True
+            yield prompt, reasoning, answer
         if not yielded:
             return
         epoch += 1
@@ -133,17 +276,113 @@ def _arc_sft_stream(cfg: Config, seed_offset: int = 0):
                 label_map = dict(zip(labels, texts))
                 chosen = label_map.get(ans, "")
                 prompt = f"{ex['question']}\n{options}\nPut the final answer letter inside \\boxed{{}}."
-                reply = f"The correct option is {ans}: {chosen}\n\n\\boxed{{{ans}}}" if chosen else f"\\boxed{{{ans}}}"
-                yield prompt, reply
+                reasoning = f"Evaluating the options, {ans} ({chosen}) best answers the question." if chosen else f"Option {ans} best answers the question."
+                yield prompt, reasoning, f"\\boxed{{{ans}}}"
         epoch += 1
+
+
+def _normalize_chat_messages(raw_messages) -> list[dict[str, str]] | None:
+    if not isinstance(raw_messages, list):
+        return None
+    cleaned: list[dict[str, str]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = _as_text(item.get("content"))
+        if role not in ("system", "user", "assistant") or not content:
+            continue
+        if role == "system" and cleaned:
+            continue
+        if cleaned and cleaned[-1]["role"] == role:
+            continue
+        cleaned.append({"role": role, "content": content})
+    while cleaned and cleaned[-1]["role"] != "assistant":
+        cleaned.pop()
+    has_user = any(m["role"] == "user" for m in cleaned)
+    has_assistant = any(m["role"] == "assistant" for m in cleaned)
+    if not (has_user and has_assistant):
+        return None
+    return cleaned
+
+
+def _nemotron_chat_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_CHAT_NEMOTRON_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            raw_in = ex.get("input")
+            output = _as_text(ex.get("output"))
+            if not output:
+                continue
+            if isinstance(raw_in, list) and len(raw_in) > 1:
+                msgs = _normalize_chat_messages(list(raw_in) + [{"role": "assistant", "content": output}])
+                if msgs is not None:
+                    yielded = True
+                    yield msgs, "", ""
+                continue
+            prompt = _as_text(raw_in)
+            if not prompt:
+                continue
+            reasoning, answer = _split_think_and_answer(output)
+            if not answer:
+                continue
+            yielded = True
+            yield prompt, reasoning, answer
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(source, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            msgs = _normalize_chat_messages(ex.get("messages"))
+            if msgs is None:
+                continue
+            yielded = True
+            yield msgs, "", ""
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
+    subsources = [
+        ("nemotron_chat", 0.30, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
+        ("smoltalk2_magpie", 0.25, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MAGPIE_SOURCE, cfg, seed_offset + 31)),
+        ("smoltalk2_everyday", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
+        ("smoltalk2_everyday_think", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_THINK_SOURCE, cfg, seed_offset + 101)),
+        ("smoltalk2_mt_if_think", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
+    ]
+    rng = random.Random(cfg.seed + seed_offset + 409)
+    iters: list = [None] * len(subsources)
+    alive = list(range(len(subsources)))
+    while alive:
+        weights = [subsources[i][1] for i in alive]
+        idx = rng.choices(alive, weights=weights, k=1)[0]
+        try:
+            if iters[idx] is None:
+                iters[idx] = iter(subsources[idx][2]())
+            yield next(iters[idx])
+        except StopIteration:
+            alive.remove(idx)
+        except Exception as exc:
+            print(f"[sft] chat subsource dropped: {subsources[idx][0]} ({type(exc).__name__}: {exc})")
+            alive.remove(idx)
 
 
 def _sft_example_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.35), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
-        ("math", getattr(cfg, "sft_math_weight", 0.25), lambda: _math_sft_stream(cfg, seed_offset)),
-        ("openmath", getattr(cfg, "sft_openmath_weight", 0.25), lambda: _openmath_sft_stream(cfg, seed_offset)),
-        ("arc", getattr(cfg, "sft_arc_weight", 0.15), lambda: _arc_sft_stream(cfg, seed_offset)),
+        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.18), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
+        ("math", getattr(cfg, "sft_math_weight", 0.16), lambda: _math_sft_stream(cfg, seed_offset)),
+        ("openmath", getattr(cfg, "sft_openmath_weight", 0.18), lambda: _openmath_sft_stream(cfg, seed_offset)),
+        ("opencode", getattr(cfg, "sft_opencode_weight", 0.13), lambda: _opencode_sft_stream(cfg, seed_offset)),
+        ("science", getattr(cfg, "sft_science_weight", 0.08), lambda: _science_sft_stream(cfg, seed_offset)),
+        ("arc", getattr(cfg, "sft_arc_weight", 0.09), lambda: _arc_sft_stream(cfg, seed_offset)),
+        ("chat", getattr(cfg, "sft_chat_weight", 0.18), lambda: _chat_sft_stream(cfg, seed_offset)),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
@@ -163,12 +402,12 @@ def _sft_example_stream(cfg: Config, seed_offset: int = 0):
             alive.remove(idx)
 
 
-def format_sft_example(question: str, answer: str, tok, max_seq_len: int) -> tuple[list[int], list[int]]:
-    prompt_text = tok.apply_chat_template(
-        [{"role": "user", "content": question}], tokenize=False, add_generation_prompt=True
-    )
+def format_sft_example(question: str, answer: str, tok, max_seq_len: int, effort: str = "medium") -> tuple[list[int], list[int]]:
+    sys_msg = {"role": "system", "content": effort_system_prompt(effort)}
+    user_msg = {"role": "user", "content": question}
+    prompt_text = tok.apply_chat_template([sys_msg, user_msg], tokenize=False, add_generation_prompt=True)
     full_text = tok.apply_chat_template(
-        [{"role": "user", "content": question}, {"role": "assistant", "content": answer}],
+        [sys_msg, user_msg, {"role": "assistant", "content": answer}],
         tokenize=False,
         add_generation_prompt=False,
     )
@@ -181,6 +420,57 @@ def format_sft_example(question: str, answer: str, tok, max_seq_len: int) -> tup
     prompt_len = min(len(prompt_ids), len(full_ids))
     full_ids = full_ids[:max_seq_len]
     labels = ([-100] * prompt_len + full_ids[prompt_len:])[: len(full_ids)]
+    return full_ids, labels
+
+
+def _classify_messages_effort(messages: list[dict[str, str]], tok, cfg: Config) -> str | None:
+    max_r_len = 0
+    for msg in messages:
+        if msg["role"] != "assistant":
+            continue
+        reasoning, _ = _split_think_and_answer(msg["content"])
+        if reasoning:
+            r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
+            if r_len > max_r_len:
+                max_r_len = r_len
+    if max_r_len == 0:
+        return "none"
+    return _classify_effort(max_r_len, cfg)
+
+
+def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, effort: str = "none") -> tuple[list[int], list[int]]:
+    sys_content = effort_system_prompt(effort)
+    start_idx = 0
+    if messages and messages[0]["role"] == "system":
+        extra_sys = messages[0]["content"].strip()
+        if extra_sys:
+            sys_content = f"{sys_content}\n\n{extra_sys}"
+        start_idx = 1
+    conv: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
+    for msg in messages[start_idx:]:
+        role = msg["role"]
+        content = msg["content"].strip()
+        if role == "assistant":
+            reasoning, answer = _split_think_and_answer(content)
+            content = _build_effort_reply(reasoning, answer, effort if reasoning else "none")
+        conv.append({"role": role, "content": content})
+    full_text = tok.apply_chat_template(conv, tokenize=False, add_generation_prompt=False)
+    full_ids = tok(full_text, add_special_tokens=False).input_ids
+    labels = [-100] * len(full_ids)
+    eos_str = tok.eos_token or ""
+    for i, msg in enumerate(conv):
+        if msg["role"] != "assistant":
+            continue
+        start_text = tok.apply_chat_template(conv[:i], tokenize=False, add_generation_prompt=True)
+        end_text = tok.apply_chat_template(conv[: i + 1], tokenize=False, add_generation_prompt=False)
+        if i < len(conv) - 1 and eos_str and end_text.endswith(eos_str):
+            end_text = end_text[: -len(eos_str)]
+        start_ids = tok(start_text, add_special_tokens=False).input_ids
+        end_ids = tok(end_text, add_special_tokens=False).input_ids
+        if len(start_ids) < len(end_ids) <= len(full_ids) and full_ids[: len(start_ids)] == start_ids and full_ids[: len(end_ids)] == end_ids:
+            labels[len(start_ids) : len(end_ids)] = full_ids[len(start_ids) : len(end_ids)]
+    full_ids = full_ids[:max_seq_len]
+    labels = labels[: len(full_ids)]
     return full_ids, labels
 
 
@@ -198,11 +488,36 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
+    rng = random.Random(cfg.seed + seed_offset + 991)
+    none_prob = float(getattr(cfg, "sft_none_fraction", 0.15))
     buf_ids, buf_labels = [], []
-    for question, answer in _sft_example_stream(cfg, seed_offset=seed_offset):
-        ids, labels = format_sft_example(question, answer, tok, cfg.max_seq_len)
-        if len(ids) < 2 or not any(label != -100 for label in labels[1:]):
-            continue
+    for question, reasoning, final_body in _sft_example_stream(cfg, seed_offset=seed_offset):
+        if isinstance(question, list):
+            trimmed = list(question)
+            ids, labels = [], []
+            while trimmed:
+                effort = _classify_messages_effort(trimmed, tok, cfg)
+                if effort is not None:
+                    ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=effort)
+                    if len(ids) < cfg.max_seq_len:
+                        break
+                trimmed.pop()
+                while trimmed and trimmed[-1]["role"] != "assistant":
+                    trimmed.pop()
+            if not trimmed or len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+                continue
+        else:
+            if not reasoning or rng.random() < none_prob:
+                effort = "none"
+            else:
+                r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
+                effort = _classify_effort(r_len, cfg)
+                if effort is None:
+                    continue
+            reply = _build_effort_reply(reasoning, final_body, effort)
+            ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=effort)
+            if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+                continue
         buf_ids.append(ids)
         buf_labels.append(labels)
         if len(buf_ids) == cfg.micro_batch_size:
@@ -234,10 +549,14 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
     batches_done = 0
     buf_ids, buf_labels = [], []
     for ex in ds:
-        pair = _format_gsm8k_pair(ex)
-        if pair is None:
+        q = (ex.get("question") or "").strip()
+        split = _split_gsm8k(ex.get("answer") or "")
+        if not q or split is None:
             continue
-        ids, labels = format_sft_example(pair[0], pair[1], tok, cfg.max_seq_len)
+        r_len = len(tok(split[0], add_special_tokens=False).input_ids)
+        effort = _classify_effort(r_len, cfg) or "medium"
+        reply = _build_effort_reply(split[0], split[1], effort)
+        ids, labels = format_sft_example(f"{q}\n\nPut your final answer inside \\boxed{{}}.", reply, tok, cfg.max_seq_len, effort=effort)
         if len(ids) < 2 or not any(label != -100 for label in labels[1:]):
             continue
         buf_ids.append(ids)
@@ -288,13 +607,20 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
-    model = Model(cfg).to(device)
-    optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=cfg.weight_decay)
-    start_step, tokens_seen = 0, 0
+    sft_cfg = Config(**{k: (False if k == "use_mtp" else v) for k, v in vars(cfg).items()})
+    ckpt = None
     if checkpoint and os.path.exists(checkpoint):
         ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+        raw_state = ckpt["model"] if (isinstance(ckpt, dict) and "model" in ckpt) else ckpt
+        if isinstance(raw_state, dict) and not any(k.startswith("final_attn_res.") for k in _strip_compile_prefix(raw_state)):
+            sft_cfg.attn_res_blocks = 0
+    model = Model(sft_cfg).to(device)
+    optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=cfg.weight_decay)
+    start_step, tokens_seen = 0, 0
+    if ckpt is not None:
         if isinstance(ckpt, dict) and "model" in ckpt:
-            model.load_state_dict(_strip_compile_prefix(ckpt["model"]))
+            clean = {k: v for k, v in _strip_compile_prefix(ckpt["model"]).items() if not k.startswith("mtp.")}
+            model.load_state_dict(clean)
             if getattr(model.cfg, "tie_embeddings", True):
                 model.lm_head.weight = model.tok_emb.weight
             if ckpt.get("stage") == "sft" and "optimizer" in ckpt:
@@ -307,6 +633,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     torch.cuda.set_rng_state_all([s.cpu() for s in ckpt["rng_cuda"]])
         else:
             load_model_checkpoint(checkpoint, model, device)
+    cfg = sft_cfg
     start_tokens = tokens_seen
     total_steps = max(1, cfg.sft_steps)
     warmup_steps = min(cfg.sft_warmup_steps, total_steps)
