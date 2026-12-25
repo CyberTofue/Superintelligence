@@ -18,15 +18,16 @@
   <img src="https://img.shields.io/badge/params-72.9M-d97706" alt="Params" />
   <img src="https://img.shields.io/badge/context-2K-0284c7" alt="Context" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-65a30d" alt="License" />
+  <a href="https://huggingface.co/plasmova/Superintelligence-1"><img src="https://img.shields.io/badge/Hugging%20Face-Weights-FFD21E?logo=huggingface&logoColor=000" alt="Hugging Face" /></a>
 </p>
 
 <p align="center">
-  Superintelligence 1 is the first model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
+  Superintelligence 1 is a SOTA sub-100M frontier reasoning language model and the first release in the Superintelligence ecosystem, setting the reasoning frontier for its size.
 </p>
 
 ## Benchmarks
 
-Evaluated on **19,514** official test questions across 8 benchmarks (all single-answer greedy scores; 8-try voting reaches **22.0%** on GSM8K and **6.2%** on MATH-500).
+Superintelligence 1 (72.9M params, 20B tokens) sets the **SOTA sub-100M reasoning frontier**, beating every major open model under 400M on GSM8K math reasoning as well as classic 7B to 175B models. Single-answer scores are shown below; 8-try voting reaches **22.0%** on GSM8K and **6.2%** on MATH-500.
 
 <p align="center">
   <picture>
@@ -52,16 +53,16 @@ Evaluated on **19,514** official test questions across 8 benchmarks (all single-
   </picture>
 </p>
 
-| Benchmark | Questions | Superintelligence 1 (72.9M) | Notable Larger Models Beaten |
-| :--- | :---: | :---: | :--- |
-| **GSM8K** | 1,319 | **17.5%** *(22.0% with 8-try voting)* | `Gemma 3 270M` (1.4%), `SmolLM2 135M` (1.4%), `MobileLLM-R1 140M` (3.0% / 16.3%), `SmolLM2 360M` (7.4%), `LLaMA-1 7B` (11.0%), `LaMDA 137B` (14.3%), `Llama-2 7B` (14.6%), `GPT-3 175B` (15.6%) |
-| **MATH-500** | 500 | **5.0%** *(6.2% with 8-try voting)* | `MobileLLM-R1 140M Base` (4.6%) |
-| **SciQ** | 1,000 | **80.6%** | `OPT-350M` (70.2%), `Pythia 70M` (56.4%), `OPT-125M` (55.2%), `GPT-Neo 125M` (55.0%) |
-| **ARC-Easy** | 2,376 | **47.4%** | `GPT-2 124M` (43.8%), `Pythia 160M` (43.2%), `OPT-125M` (40.3%), `GPT-Neo 125M` (38.5%), `Pythia 70M` (36.0%) |
-| **ARC-Challenge** | 1,172 | **26.6%** | `Pythia 410M` (24.2%), `Pythia 160M` (23.1%), `GPT-2 124M` (22.7%), `OPT-125M` (22.7%), `Pythia 70M` (21.8%) |
-| **HellaSwag** | 10,042 | **31.6%** | `OPT-125M` (31.3%), `GPT-2 124M` (31.1%), `Pythia 160M` (30.2%) |
-| **PIQA** | 1,838 | **58.8%** | Physical commonsense |
-| **WinoGrande** | 1,267 | **49.4%** | Sentence logic |
+| Benchmark | Superintelligence 1 (72.9M) | Notable Larger & Peer Models Beaten |
+| :--- | :---: | :--- |
+| **GSM8K** | **17.5%** *(22.0% with 8-try voting)* | `Gemma 3 270M` (1.4%), `SmolLM2 135M` (1.4%), `MobileLLM-R1 140M` (3.0% / 16.3%), `SmolLM2 360M` (7.4%), `LLaMA-1 7B` (11.0%), `LaMDA 137B` (14.3%), `Llama-2 7B` (14.6%), `GPT-3 175B` (15.6%) |
+| **MATH-500** | **5.0%** *(6.2% with 8-try voting)* | `MobileLLM-R1 140M Base` (4.6%) |
+| **SciQ** | **80.6%** | `OPT-350M` (70.2%), `Pythia 70M` (56.4%), `OPT-125M` (55.2%), `GPT-Neo 125M` (55.0%) |
+| **ARC-Easy** | **47.4%** | `GPT-2 124M` (43.8%), `Pythia 160M` (43.2%), `OPT-125M` (40.3%), `GPT-Neo 125M` (38.5%), `Pythia 70M` (36.0%) |
+| **ARC-Challenge** | **26.6%** | `Pythia 410M` (24.2%), `Pythia 160M` (23.1%), `GPT-2 124M` (22.7%), `OPT-125M` (22.7%), `Pythia 70M` (21.8%) |
+| **HellaSwag** | **31.6%** | `OPT-125M` (31.3%), `GPT-2 124M` (31.1%), `Pythia 160M` (30.2%) |
+| **PIQA** | **58.8%** | `Pythia 70M` (53.2%) |
+| **WinoGrande** | **49.4%** | `GPT-2 124M` (48.5%), `GPT-Neo 125M` (49.1%) |
 
 ## Architecture
 
