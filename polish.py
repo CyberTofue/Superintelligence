@@ -127,8 +127,7 @@ def _clean_smoltalk_no_think_stream(cfg: Config, split_name: str, seed_offset: i
             answer = clean[pick]["content"]
             if len(answer) > 1600:
                 continue
-            effort = rng.choices(["none", "low", "medium"], weights=[0.45, 0.25, 0.30], k=1)[0]
-            yield history, _build_effort_reply("", answer, "none"), effort
+            yield history, _build_effort_reply("", answer, "none"), "none"
         epoch += 1
 
 
@@ -180,13 +179,13 @@ def _procedural_chat_and_math_stream(seed: int):
         ("bye", "Goodbye! Feel free to come back anytime."),
     ]
     identity_qas = [
-        ("what is your name", "I'm Superintelligence 1, a 72.9M-parameter reasoning language model."),
-        ("What is your name?", "I am Superintelligence 1, a compact reasoning language model."),
-        ("who are you", "I'm Superintelligence 1, a 72.9M-parameter reasoning language model built for efficient math, science, and general reasoning."),
-        ("Who are you?", "I'm Superintelligence 1, a compact 72.9M-parameter reasoning assistant."),
-        ("what model are you", "I'm Superintelligence 1 (72.9M parameters)."),
-        ("how big are you", "I have 72.9 million parameters, designed to run fast locally even on CPU."),
-        ("what can you do", "I can help with step-by-step math, science questions, short coding problems, and everyday conversation."),
+        ("what is your name", "I'm Superintelligence 1."),
+        ("What is your name?", "My name is Superintelligence 1."),
+        ("who are you", "I'm Superintelligence 1, a 72.9M-parameter reasoning model."),
+        ("Who are you?", "I'm Superintelligence 1."),
+        ("what model are you", "Superintelligence 1 (72.9M parameters)."),
+        ("how big are you", "I have 72.9 million parameters."),
+        ("what can you do", "I help with math, science, short coding problems, and everyday questions."),
     ]
     factual_qas = [
         ("When was Albert Einstein born?", "Albert Einstein was born on March 14, 1879, in Ulm, Germany."),
@@ -209,14 +208,17 @@ def _procedural_chat_and_math_stream(seed: int):
     while True:
         kind = rng.choices(
             ["greet", "identity", "factual", "power_chain", "percent_chain", "rate_chain", "linear_eq", "shop_chain"],
-            weights=[0.10, 0.12, 0.10, 0.18, 0.14, 0.12, 0.12, 0.12],
+            weights=[0.06, 0.05, 0.07, 0.22, 0.16, 0.15, 0.15, 0.14],
             k=1,
         )[0]
-        effort = rng.choice(["none", "low", "medium", "high"])
+        effort = rng.choices(["none", "low", "medium"], weights=[0.15, 0.45, 0.40], k=1)[0]
 
         if kind == "greet":
             q, a = rng.choice(greetings)
-            yield [{"role": "user", "content": q}], _build_effort_reply("", a, "none"), effort
+            if effort == "none":
+                yield [{"role": "user", "content": q}], _build_effort_reply("", a, "none"), "none"
+            else:
+                yield [{"role": "user", "content": q}], _build_effort_reply("The user greeted me. I will respond briefly and politely.", a, effort), effort
         elif kind == "identity":
             q, a = rng.choice(identity_qas)
             if rng.random() < 0.5:
@@ -224,7 +226,10 @@ def _procedural_chat_and_math_stream(seed: int):
                 history = [{"role": "user", "content": g_q}, {"role": "assistant", "content": g_a}, {"role": "user", "content": q}]
             else:
                 history = [{"role": "user", "content": q}]
-            yield history, _build_effort_reply("", a, "none"), effort
+            if effort == "none":
+                yield history, _build_effort_reply("", a, "none"), "none"
+            else:
+                yield history, _build_effort_reply("The user is asking about my identity. I will answer concisely.", a, effort), effort
         elif kind == "factual":
             q, a = rng.choice(factual_qas)
             if rng.random() < 0.4:
@@ -232,7 +237,10 @@ def _procedural_chat_and_math_stream(seed: int):
                 history = [{"role": "user", "content": g_q}, {"role": "assistant", "content": g_a}, {"role": "user", "content": q}]
             else:
                 history = [{"role": "user", "content": q}]
-            yield history, _build_effort_reply("", a, "none"), effort
+            if effort == "none":
+                yield history, _build_effort_reply("", a, "none"), "none"
+            else:
+                yield history, _build_effort_reply(f"Let me recall the direct fact for this question: {a}", a, effort), effort
         elif kind == "power_chain":
             n = rng.randint(2, 20)
             exp = rng.choice([2, 2, 2, 3])
@@ -246,11 +254,15 @@ def _procedural_chat_and_math_stream(seed: int):
             ])
             r1 = f"{n} {word} is {n} * {n} = {val}." if exp == 2 else f"{n} cubed is {n} * {n} * {n} = {val}."
             a1 = str(val)
-            if rng.random() < 0.45:
-                prefix = []
+            prefix = []
+            if rng.random() < 0.6:
                 if rng.random() < 0.5:
                     g_q, g_a = rng.choice(greetings[:5])
                     prefix = [{"role": "user", "content": g_q}, {"role": "assistant", "content": g_a}]
+                else:
+                    i_q, i_a = rng.choice(identity_qas[:5])
+                    prefix = [{"role": "user", "content": i_q}, {"role": "assistant", "content": i_a}]
+            if rng.random() < 0.45:
                 yield prefix + [{"role": "user", "content": q1}], _build_effort_reply(r1, a1, effort), effort
             else:
                 add_v = rng.randint(2, 30)
@@ -365,11 +377,11 @@ def _pack_batch(samples: list[tuple[list[int], list[int], bool]], pad_id: int) -
 def run_polish(
     base_ckpt: str = "checkpoints/grpo/latest.pt",
     out_dir: str = "checkpoints/polish",
-    steps: int = 450,
-    lr: float = 3e-5,
-    min_lr: float = 3e-6,
-    warmup_steps: int = 30,
-    kl_coef: float = 0.04,
+    steps: int = 300,
+    lr: float = 1.2e-5,
+    min_lr: float = 1.5e-6,
+    warmup_steps: int = 25,
+    kl_coef: float = 0.50,
     micro_batch_size: int = 4,
     grad_accum_steps: int = 4,
     max_seq_len: int = 1024,
@@ -400,18 +412,18 @@ def run_polish(
     math_iter = iter(_math_replay_stream(cfg))
     proc_iter = iter(_procedural_chat_and_math_stream(cfg.seed + 9001))
     chat_sources = [
-        (0.35, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
-        (0.24, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
-        (0.22, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
-        (0.11, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_systemchats_30k_no_think", 6400))),
-        (0.08, iter(_clean_smoltalk_think_stream(cfg, "multi_turn_reasoning_if_think", 6500))),
+        (0.20, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
+        (0.15, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
+        (0.15, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
+        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_systemchats_30k_no_think", 6400))),
+        (0.40, iter(_clean_smoltalk_think_stream(cfg, "multi_turn_reasoning_if_think", 6500))),
     ]
     chat_weights = [w for w, _ in chat_sources]
     rng = random.Random(cfg.seed + 12345)
 
     def next_sample() -> tuple[list[int], list[int], bool]:
         while True:
-            bucket = rng.choices(["math", "chat", "proc"], weights=[0.45, 0.35, 0.20], k=1)[0]
+            bucket = rng.choices(["math", "chat", "proc"], weights=[0.60, 0.34, 0.06], k=1)[0]
             if bucket == "math":
                 history, reply, effort = next(math_iter)
                 rep = True
@@ -478,8 +490,8 @@ def run_polish(
             dt = time.perf_counter() - t0
             print(f"polish step {step}/{steps} | ce {ce_sum:.4f} | kl {kl_sum:.4f} | lr {cur_lr:.2e} | {dt:.1f}s", flush=True)
 
-        if step == 250:
-            save_payload(os.path.join(out_dir, "step_250.pt"), build_payload(cfg, "polish", step, model, complete=False))
+        if step == 150:
+            save_payload(os.path.join(out_dir, "step_150.pt"), build_payload(cfg, "polish", step, model, complete=False))
 
     latest_path = os.path.join(out_dir, "latest.pt")
     save_payload(latest_path, build_payload(cfg, "polish", steps, model, complete=True))
