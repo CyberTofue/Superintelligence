@@ -64,6 +64,16 @@ Superintelligence 1 (72.9M params, 20B tokens) sets the **SOTA sub-100M reasonin
 | **PIQA** | **58.8%** | `Pythia 70M` (53.2%) |
 | **WinoGrande** | **49.4%** | `GPT-2 124M` (48.5%), `GPT-Neo 125M` (49.1%) |
 
+### Reproduce Benchmarks
+
+```bash
+pip install lm-eval accelerate
+lm_eval --model hf \
+  --model_args pretrained=plasmova/Superintelligence-1,trust_remote_code=True,dtype=bfloat16 \
+  --tasks arc_easy,arc_challenge,hellaswag,piqa,winogrande,sciq \
+  --batch_size 64
+```
+
 ## Architecture
 
 - 72.9M parameter deep-and-thin decoder-only transformer (20 layers, d_model 512, 8Q/2KV GQA, 2048 context)
