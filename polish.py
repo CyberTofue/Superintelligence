@@ -20,7 +20,9 @@ from sft import (
     _gsm8k_sft_stream,
     _math_sft_stream,
     _metamath_sft_stream,
+    _nemotron_chat_sft_stream,
     _openmath2_sft_stream,
+    _openmath_sft_stream,
     _sciq_sft_stream,
     _split_think_and_answer,
     effort_system_prompt,
@@ -86,9 +88,8 @@ def _format_prefix_and_target(
     if len(full_ids) <= len(prompt_ids) or full_ids[: len(prompt_ids)] != prompt_ids:
         target_ids = tok(target_reply + end_tok, add_special_tokens=False).input_ids
         full_ids = prompt_ids + target_ids
-    if len(prompt_ids) >= max_seq_len - 16:
+    if len(prompt_ids) >= max_seq_len - 16 or len(full_ids) > max_seq_len:
         return None
-    full_ids = full_ids[:max_seq_len]
     labels = [-100] * len(prompt_ids) + full_ids[len(prompt_ids) :]
     if all(x == -100 for x in labels):
         return None
@@ -165,6 +166,38 @@ def _clean_smoltalk_think_stream(cfg: Config, split_name: str, seed_offset: int)
         epoch += 1
 
 
+def _clean_nemotron_chat_think_stream(cfg: Config, seed_offset: int):
+    rng = random.Random(cfg.seed + seed_offset)
+    for item, reasoning, answer in _nemotron_chat_sft_stream(cfg, seed_offset=seed_offset):
+        if isinstance(item, list):
+            asst_indices = [i for i, m in enumerate(item) if m["role"] == "assistant" and i > 0 and item[i - 1]["role"] == "user"]
+            if not asst_indices:
+                continue
+            pick = rng.choice(asst_indices)
+            r, a = _split_think_and_answer(item[pick]["content"])
+            if not a or _has_greeting_leak(r) or _has_greeting_leak(a):
+                continue
+            if len(r) > 2200 or len(a) > 1600:
+                continue
+            history = item[:pick]
+            if r:
+                effort = "low" if len(r) < 350 else "medium"
+                yield history, _build_effort_reply(r, a, effort), effort
+            else:
+                yield history, _build_effort_reply("", a, "none"), "none"
+        else:
+            if not answer or _has_greeting_leak(reasoning) or _has_greeting_leak(answer):
+                continue
+            if len(reasoning) > 2200 or len(answer) > 1600:
+                continue
+            history = [{"role": "user", "content": item}]
+            if reasoning:
+                effort = "low" if len(reasoning) < 350 else "medium"
+                yield history, _build_effort_reply(reasoning, answer, effort), effort
+            else:
+                yield history, _build_effort_reply("", answer, "none"), "none"
+
+
 def _procedural_chat_and_math_stream(seed: int):
     rng = random.Random(seed)
     greetings = [
@@ -208,10 +241,10 @@ def _procedural_chat_and_math_stream(seed: int):
     while True:
         kind = rng.choices(
             ["greet", "identity", "factual", "power_chain", "percent_chain", "rate_chain", "linear_eq", "shop_chain"],
-            weights=[0.06, 0.05, 0.07, 0.22, 0.16, 0.15, 0.15, 0.14],
+            weights=[0.12, 0.14, 0.10, 0.20, 0.14, 0.10, 0.10, 0.10],
             k=1,
         )[0]
-        effort = rng.choices(["none", "low", "medium"], weights=[0.15, 0.45, 0.40], k=1)[0]
+        effort = rng.choices(["none", "low", "medium"], weights=[0.15, 0.35, 0.50], k=1)[0]
 
         if kind == "greet":
             q, a = rng.choice(greetings)
@@ -341,12 +374,13 @@ def _procedural_chat_and_math_stream(seed: int):
 def _math_replay_stream(cfg: Config):
     rng = random.Random(cfg.seed + 777)
     sources = [
-        (0.40, _openmath2_sft_stream(cfg, seed_offset=5100)),
-        (0.22, _metamath_sft_stream(cfg, seed_offset=5200)),
-        (0.16, _gsm8k_sft_stream(cfg, seed_offset=5300)),
-        (0.11, _math_sft_stream(cfg, seed_offset=5400)),
-        (0.06, _sciq_sft_stream(cfg, seed_offset=5500)),
-        (0.05, _arc_sft_stream(cfg, seed_offset=5600)),
+        (0.32, _openmath2_sft_stream(cfg, seed_offset=5100)),
+        (0.18, _metamath_sft_stream(cfg, seed_offset=5200)),
+        (0.14, _gsm8k_sft_stream(cfg, seed_offset=5300)),
+        (0.16, _math_sft_stream(cfg, seed_offset=5400)),
+        (0.12, _openmath_sft_stream(cfg, seed_offset=5450)),
+        (0.04, _sciq_sft_stream(cfg, seed_offset=5500)),
+        (0.04, _arc_sft_stream(cfg, seed_offset=5600)),
     ]
     weights = [w for w, _ in sources]
     iters = [iter(s) for _, s in sources]
@@ -377,14 +411,14 @@ def _pack_batch(samples: list[tuple[list[int], list[int], bool]], pad_id: int) -
 def run_polish(
     base_ckpt: str = "checkpoints/grpo/latest.pt",
     out_dir: str = "checkpoints/polish",
-    steps: int = 300,
-    lr: float = 1.2e-5,
-    min_lr: float = 1.5e-6,
-    warmup_steps: int = 25,
-    kl_coef: float = 0.50,
+    steps: int = 500,
+    lr: float = 2.0e-5,
+    min_lr: float = 2.0e-6,
+    warmup_steps: int = 30,
+    kl_coef: float = 0.35,
     micro_batch_size: int = 4,
     grad_accum_steps: int = 4,
-    max_seq_len: int = 1024,
+    max_seq_len: int = 1536,
 ) -> str:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -412,18 +446,19 @@ def run_polish(
     math_iter = iter(_math_replay_stream(cfg))
     proc_iter = iter(_procedural_chat_and_math_stream(cfg.seed + 9001))
     chat_sources = [
-        (0.20, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
-        (0.15, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
-        (0.15, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
-        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_systemchats_30k_no_think", 6400))),
-        (0.40, iter(_clean_smoltalk_think_stream(cfg, "multi_turn_reasoning_if_think", 6500))),
+        (0.32, iter(_clean_nemotron_chat_think_stream(cfg, 6050))),
+        (0.20, iter(_clean_smoltalk_think_stream(cfg, "multi_turn_reasoning_if_think", 6500))),
+        (0.16, iter(_clean_smoltalk_think_stream(cfg, "smoltalk_systemchats_Qwen3_32B_think", 6600))),
+        (0.12, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
+        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
+        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
     ]
     chat_weights = [w for w, _ in chat_sources]
     rng = random.Random(cfg.seed + 12345)
 
     def next_sample() -> tuple[list[int], list[int], bool]:
         while True:
-            bucket = rng.choices(["math", "chat", "proc"], weights=[0.60, 0.34, 0.06], k=1)[0]
+            bucket = rng.choices(["math", "chat", "proc"], weights=[0.50, 0.40, 0.10], k=1)[0]
             if bucket == "math":
                 history, reply, effort = next(math_iter)
                 rep = True
@@ -490,8 +525,8 @@ def run_polish(
             dt = time.perf_counter() - t0
             print(f"polish step {step}/{steps} | ce {ce_sum:.4f} | kl {kl_sum:.4f} | lr {cur_lr:.2e} | {dt:.1f}s", flush=True)
 
-        if step == 150:
-            save_payload(os.path.join(out_dir, "step_150.pt"), build_payload(cfg, "polish", step, model, complete=False))
+        if step == 250:
+            save_payload(os.path.join(out_dir, "step_250.pt"), build_payload(cfg, "polish", step, model, complete=False))
 
     latest_path = os.path.join(out_dir, "latest.pt")
     save_payload(latest_path, build_payload(cfg, "polish", steps, model, complete=True))
