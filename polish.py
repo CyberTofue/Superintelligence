@@ -313,7 +313,7 @@ def _procedural_chat_and_math_stream(seed: int):
                     q2 = rng.choice([f"multiply that by {mul_v}", f"now times {mul_v}"])
                     res2 = val * mul_v
                     r2 = f"Starting from {val}, multiplying by {mul_v} gives {val} * {mul_v} = {res2}."
-                history = [{"role": "user", "content": q1}, {"role": "assistant", "content": a1}, {"role": "user", "content": q2}]
+                history = prefix + [{"role": "user", "content": q1}, {"role": "assistant", "content": a1}, {"role": "user", "content": q2}]
                 yield history, _build_effort_reply(r2, str(res2), effort), effort
         elif kind == "percent_chain":
             pct = rng.choice([5, 10, 15, 20, 25, 30, 40, 50, 75])
@@ -371,28 +371,30 @@ def _procedural_chat_and_math_stream(seed: int):
             yield [{"role": "user", "content": q}], _build_effort_reply(r, f"${tot_s}", effort), effort
 
 
-def _math_replay_stream(cfg: Config):
+def _math_replay_stream(cfg: Config, tok):
     rng = random.Random(cfg.seed + 777)
     sources = [
-        (0.32, _openmath2_sft_stream(cfg, seed_offset=5100)),
-        (0.18, _metamath_sft_stream(cfg, seed_offset=5200)),
+        (0.24, _openmath2_sft_stream(cfg, seed_offset=5100)),
+        (0.12, _metamath_sft_stream(cfg, seed_offset=5200)),
         (0.14, _gsm8k_sft_stream(cfg, seed_offset=5300)),
-        (0.16, _math_sft_stream(cfg, seed_offset=5400)),
-        (0.12, _openmath_sft_stream(cfg, seed_offset=5450)),
-        (0.04, _sciq_sft_stream(cfg, seed_offset=5500)),
-        (0.04, _arc_sft_stream(cfg, seed_offset=5600)),
+        (0.20, _math_sft_stream(cfg, seed_offset=5400)),
+        (0.18, _openmath_sft_stream(cfg, seed_offset=5450)),
+        (0.06, _sciq_sft_stream(cfg, seed_offset=5500)),
+        (0.06, _arc_sft_stream(cfg, seed_offset=5600)),
     ]
     weights = [w for w, _ in sources]
     iters = [iter(s) for _, s in sources]
+    low_cap = int(getattr(cfg, "sft_low_max_tokens", 180))
+    med_cap = max(850, int(getattr(cfg, "sft_medium_max_tokens", 700)))
     while True:
         idx = rng.choices(range(len(iters)), weights=weights, k=1)[0]
         q, reasoning, final_ans = next(iters[idx])
-        r_len = len(reasoning.split())
-        effort = "low" if r_len < 90 else ("medium" if r_len < 320 else "high")
-        if rng.random() < 0.08:
+        r_toks = len(tok(reasoning, add_special_tokens=False).input_ids)
+        effort = "low" if r_toks <= low_cap else ("medium" if r_toks <= med_cap else "high")
+        if rng.random() < 0.05:
             effort = "none"
         reply = _build_effort_reply(reasoning, final_ans, effort)
-        yield [{"role": "user", "content": q}], reply, effort
+        yield [{"role": "user", "content": q}], reply, effort, final_ans
 
 
 def _pack_batch(samples: list[tuple[list[int], list[int], bool]], pad_id: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -410,15 +412,15 @@ def _pack_batch(samples: list[tuple[list[int], list[int], bool]], pad_id: int) -
 
 def run_polish(
     base_ckpt: str = "checkpoints/grpo/latest.pt",
-    out_dir: str = "checkpoints/polish",
-    steps: int = 500,
-    lr: float = 2.0e-5,
-    min_lr: float = 2.0e-6,
-    warmup_steps: int = 30,
-    kl_coef: float = 0.35,
+    out_dir: str = "checkpoints/polish_v4",
+    steps: int = 600,
+    lr: float = 1.8e-5,
+    min_lr: float = 1.8e-6,
+    warmup_steps: int = 35,
+    kl_coef: float = 0.50,
     micro_batch_size: int = 4,
     grad_accum_steps: int = 4,
-    max_seq_len: int = 1536,
+    max_seq_len: int = 1792,
 ) -> str:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -443,31 +445,45 @@ def run_polish(
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0)
 
-    math_iter = iter(_math_replay_stream(cfg))
+    math_iter = iter(_math_replay_stream(cfg, tok))
     proc_iter = iter(_procedural_chat_and_math_stream(cfg.seed + 9001))
     chat_sources = [
-        (0.32, iter(_clean_nemotron_chat_think_stream(cfg, 6050))),
+        (0.36, iter(_clean_nemotron_chat_think_stream(cfg, 6050))),
         (0.20, iter(_clean_smoltalk_think_stream(cfg, "multi_turn_reasoning_if_think", 6500))),
         (0.16, iter(_clean_smoltalk_think_stream(cfg, "smoltalk_systemchats_Qwen3_32B_think", 6600))),
-        (0.12, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
-        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
-        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
+        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
+        (0.09, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
+        (0.09, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
     ]
     chat_weights = [w for w, _ in chat_sources]
     rng = random.Random(cfg.seed + 12345)
+    recent_math_turns: list[tuple[str, str]] = []
 
     def next_sample() -> tuple[list[int], list[int], bool]:
         while True:
-            bucket = rng.choices(["math", "chat", "proc"], weights=[0.50, 0.40, 0.10], k=1)[0]
+            bucket = rng.choices(["math", "chat", "proc"], weights=[0.55, 0.35, 0.10], k=1)[0]
             if bucket == "math":
-                history, reply, effort = next(math_iter)
+                history, reply, effort, final_ans = next(math_iter)
+                if len(history[0]["content"]) < 260:
+                    recent_math_turns.append((history[0]["content"], final_ans))
+                    if len(recent_math_turns) > 64:
+                        recent_math_turns.pop(0)
                 rep = True
             elif bucket == "proc":
                 history, reply, effort = next(proc_iter)
+                if len(history) == 1 and len(history[0]["content"]) < 160 and "</think>" in reply:
+                    clean_a = _strip_think_block(reply)
+                    if clean_a:
+                        recent_math_turns.append((history[0]["content"], clean_a))
+                        if len(recent_math_turns) > 64:
+                            recent_math_turns.pop(0)
                 rep = False
             else:
                 ci = rng.choices(range(len(chat_sources)), weights=chat_weights, k=1)[0]
                 history, reply, effort = next(chat_sources[ci][1])
+                if recent_math_turns and rng.random() < 0.35 and history and history[0]["role"] == "user":
+                    mq, ma = rng.choice(recent_math_turns)
+                    history = [{"role": "user", "content": mq}, {"role": "assistant", "content": ma}] + history
                 rep = False
             encoded = _format_prefix_and_target(history, reply, tok, max_seq_len, effort)
             if encoded is not None:
@@ -525,13 +541,13 @@ def run_polish(
             dt = time.perf_counter() - t0
             print(f"polish step {step}/{steps} | ce {ce_sum:.4f} | kl {kl_sum:.4f} | lr {cur_lr:.2e} | {dt:.1f}s", flush=True)
 
-        if step == 250:
-            save_payload(os.path.join(out_dir, "step_250.pt"), build_payload(cfg, "polish", step, model, complete=False))
+        if step == 300:
+            save_payload(os.path.join(out_dir, "step_300.pt"), build_payload(cfg, "polish", step, model, complete=False))
 
     latest_path = os.path.join(out_dir, "latest.pt")
     save_payload(latest_path, build_payload(cfg, "polish", steps, model, complete=True))
-    export_checkpoint(latest_path, "exports/polish/latest")
-    print(f"[polish] saved {latest_path} and exported exports/polish/latest", flush=True)
+    export_checkpoint(latest_path, os.path.join("exports", os.path.basename(out_dir), "latest"))
+    print(f"[polish] saved {latest_path}", flush=True)
     return latest_path
 
 
