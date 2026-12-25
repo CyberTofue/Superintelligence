@@ -59,14 +59,14 @@ def _chat_sanity_check(model: Model, tok, device: torch.device, label: str) -> N
 def run_grpo_r2(
     base_ckpt: str = "checkpoints/polish_v4/latest.pt",
     out_dir: str = "checkpoints/grpo_r2",
-    steps: int = 600,
-    lr: float = 6e-6,
-    min_lr: float = 8e-7,
-    warmup_steps: int = 40,
+    steps: int = 300,
+    lr: float = 8e-6,
+    min_lr: float = 1e-6,
+    warmup_steps: int = 25,
     kl_coef: float = 0.03,
-    eval_interval: int = 100,
+    eval_interval: int = 50,
     eval_samples: int = 64,
-    save_interval: int = 100,
+    save_interval: int = 50,
     drive_dir: str | None = "/content/drive/MyDrive/Superintelligence",
 ) -> str:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -81,13 +81,15 @@ def run_grpo_r2(
     cfg.grpo_kl_coef = kl_coef
     cfg.grpo_eval_interval = eval_interval
     cfg.grpo_eval_samples = eval_samples
-    cfg.grpo_gsm8k_weight = 0.40
+    cfg.grpo_gsm8k_weight = 0.65
     cfg.grpo_math_weight = 0.35
-    cfg.grpo_openmath_weight = 0.25
+    cfg.grpo_openmath_weight = 0.0
     cfg.grpo_arc_weight = 0.0
-    cfg.grpo_max_new_tokens = 1024
-    cfg.grpo_medium_budget = 768
-    cfg.grpo_high_budget = 1408
+    cfg.grpo_low_budget = 192
+    cfg.grpo_medium_budget = 448
+    cfg.grpo_high_budget = 640
+    cfg.grpo_max_new_tokens = 640
+    cfg.grpo_rollout_prompts = 12
     cfg.grpo_temperature = 0.85
     cfg.seed = 2027
 
@@ -208,7 +210,7 @@ def run_grpo_r2(
         if best_metric is not None:
             metrics["best_val_acc"] = best_metric
 
-        if step == 1 or step % 10 == 0 or step == steps:
+        if step == 1 or step % 5 == 0 or step == steps:
             print(
                 f"grpo_r2 step {step}/{steps} | reward {avg_reward:.4f} | loss {avg_loss:.4f} | "
                 f"groups {len(active_groups)}/{cfg.grpo_prompts_per_step} | lr {optimizer.param_groups[0]['lr']:.2e} | {time.time() - t0:.1f}s",
