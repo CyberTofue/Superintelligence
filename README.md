@@ -147,6 +147,30 @@ torchrun --nproc_per_node=8 main.py
 
 All downloaded datasets, stream caches, manifests, and tokenizer files are stored under `data/` and reused across runs.
 
+## Serving
+
+### vLLM
+
+Install the official Superintelligence vLLM plugin (supports Superintelligence 1 through 4):
+
+```bash
+pip install git+https://github.com/CyberTofue/superintelligence-vllm.git
+vllm serve plasmova/Superintelligence-1 --trust-remote-code --dtype bfloat16
+```
+
+### llama.cpp and Ollama
+
+Native GGUF conversion and C++ inference are supported on the [`superintelligence`](https://github.com/CyberTofue/llama.cpp/tree/superintelligence) branch of `llama.cpp`:
+
+```bash
+git clone -b superintelligence https://github.com/CyberTofue/llama.cpp.git
+cd llama.cpp
+cmake -B build && cmake --build build --config Release -j
+python convert_hf_to_gguf.py plasmova/Superintelligence-1 --remote --outfile superintelligence-1-f16.gguf --outtype f16
+./build/bin/llama-quantize superintelligence-1-f16.gguf superintelligence-1-q4_k_m.gguf Q4_K_M
+./build/bin/llama-cli -m superintelligence-1-q4_k_m.gguf -cnv -sys "Reasoning effort: medium"
+```
+
 ## Export
 
 ```bash
