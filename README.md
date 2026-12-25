@@ -29,15 +29,27 @@
 Evaluated on **19,514** official test questions across 8 benchmarks (all single-answer greedy scores; 8-try voting reaches **22.0%** on GSM8K and **6.2%** on MATH-500).
 
 <p align="center">
-  <img src="assets/bench-gsm8k.png" alt="Math Reasoning GSM8K Benchmark" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-gsm8k-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-gsm8k.png" />
+    <img src="assets/bench-gsm8k.png" alt="Math Reasoning GSM8K Benchmark" width="100%" />
+  </picture>
 </p>
 
 <p align="center">
-  <img src="assets/bench-science.png" alt="Science and Hard Reasoning Benchmarks" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-science-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-science.png" />
+    <img src="assets/bench-science.png" alt="Science and Hard Reasoning Benchmarks" width="100%" />
+  </picture>
 </p>
 
 <p align="center">
-  <img src="assets/bench-general.png" alt="General Knowledge and Commonsense Benchmarks" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-general-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-general.png" />
+    <img src="assets/bench-general.png" alt="General Knowledge and Commonsense Benchmarks" width="100%" />
+  </picture>
 </p>
 
 | Benchmark | Questions | Superintelligence 1 (72.9M) | Notable Larger Models Beaten |
