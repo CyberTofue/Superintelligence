@@ -24,6 +24,33 @@
   Superintelligence 1 is the first model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
 </p>
 
+## Benchmarks
+
+Evaluated on **19,514** official test questions across 8 benchmarks (all single-answer greedy scores; 8-try voting reaches **22.0%** on GSM8K and **6.2%** on MATH-500).
+
+<p align="center">
+  <img src="assets/bench-gsm8k.png" alt="Math Reasoning GSM8K Benchmark" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/bench-science.png" alt="Science and Hard Reasoning Benchmarks" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/bench-general.png" alt="General Knowledge and Commonsense Benchmarks" width="100%" />
+</p>
+
+| Benchmark | Questions | Superintelligence 1 (72.9M) | Notable Larger Models Beaten |
+| :--- | :---: | :---: | :--- |
+| **GSM8K** | 1,319 | **17.5%** *(22.0% with 8-try voting)* | `Gemma 3 270M` (1.4%), `SmolLM2 135M` (1.4%), `MobileLLM-R1 140M` (3.0% / 16.3%), `SmolLM2 360M` (7.4%), `LLaMA-1 7B` (11.0%), `LaMDA 137B` (14.3%), `Llama-2 7B` (14.6%), `GPT-3 175B` (15.6%) |
+| **MATH-500** | 500 | **5.0%** *(6.2% with 8-try voting)* | `MobileLLM-R1 140M Base` (4.6%) |
+| **SciQ** | 1,000 | **80.6%** | `OPT-350M` (70.2%), `Pythia 70M` (56.4%), `OPT-125M` (55.2%), `GPT-Neo 125M` (55.0%) |
+| **ARC-Easy** | 2,376 | **47.4%** | `GPT-2 124M` (43.8%), `Pythia 160M` (43.2%), `OPT-125M` (40.3%), `GPT-Neo 125M` (38.5%), `Pythia 70M` (36.0%) |
+| **ARC-Challenge** | 1,172 | **26.6%** | `Pythia 410M` (24.2%), `Pythia 160M` (23.1%), `GPT-2 124M` (22.7%), `OPT-125M` (22.7%), `Pythia 70M` (21.8%) |
+| **HellaSwag** | 10,042 | **31.6%** | `OPT-125M` (31.3%), `GPT-2 124M` (31.1%), `Pythia 160M` (30.2%) |
+| **PIQA** | 1,838 | **58.8%** | Physical commonsense |
+| **WinoGrande** | 1,267 | **49.4%** | Sentence logic |
+
 ## Architecture
 
 - 72.9M parameter deep-and-thin decoder-only transformer (20 layers, d_model 512, 8Q/2KV GQA, 2048 context)
