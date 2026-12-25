@@ -168,7 +168,7 @@ cd llama.cpp
 cmake -B build && cmake --build build --config Release -j
 python convert_hf_to_gguf.py plasmova/Superintelligence-1 --remote --outfile superintelligence-1-f16.gguf --outtype f16
 ./build/bin/llama-quantize superintelligence-1-f16.gguf superintelligence-1-q4_k_m.gguf Q4_K_M
-./build/bin/llama-cli -m superintelligence-1-q4_k_m.gguf -cnv -sys "Reasoning effort: medium"
+./build/bin/llama-cli -m superintelligence-1-q4_k_m.gguf -sys "Reasoning effort: medium"
 ```
 
 ## Export
