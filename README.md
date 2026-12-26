@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  Superintelligence 1 is a <strong>72.9M-parameter, 50.8 MB quantized</strong> frontier reasoning language model trained on just <strong>20B tokens</strong>. It sets the SOTA sub-100M reasoning frontier, outperforming billion-parameter models up to <strong>2,400x larger</strong> (including <code>GPT-3 175B</code>, <code>LaMDA 137B</code>, <code>LLaMA-1 13B</code>, <code>Llama-2 13B</code>, <code>Gemma 1 2B</code>, <code>BLOOM 1.7B</code>, and <code>Pythia 1B</code>) across math and science reasoning while using <strong>100x to 300x fewer training tokens</strong> than modern small models.
+  Superintelligence 1 is a <strong>72.9M-parameter</strong> frontier reasoning language model trained on just <strong>20B tokens</strong>. It sets the SOTA sub-100M reasoning frontier, outperforming billion-parameter models up to <strong>2,400x larger</strong> (including <code>GPT-3 175B</code>, <code>LaMDA 137B</code>, <code>LLaMA-1 13B</code>, <code>Llama-2 13B</code>, <code>Gemma 1 2B</code>, <code>BLOOM 1.7B</code>, and <code>Pythia 1B</code>) across math and science reasoning while using <strong>100x to 300x fewer training tokens</strong> than modern small models.
 </p>
 
 ## Benchmarks
