@@ -428,7 +428,8 @@ def train_polish(
 ) -> Model:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float32
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 32000
 
     steps = max(1, int(getattr(cfg, "polish_steps", 600)))
@@ -558,7 +559,7 @@ def train_polish(
             labels = labels.to(device)
             is_replay = is_replay.to(device)
 
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=device.type == "cuda"):
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_bf16):
                 logits = model(ids[:, :-1])
                 targets = labels[:, 1:]
                 ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100)
