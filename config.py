@@ -115,4 +115,25 @@ class Config:
     grpo_save_interval: int = 100
     grpo_output: str = "checkpoints/grpo/latest.pt"
 
+    polish_steps: int = 600
+    polish_lr: float = 1.8e-5
+    polish_min_lr: float = 1.8e-6
+    polish_warmup_steps: int = 35
+    polish_kl_coef: float = 0.50
+    polish_micro_batch_size: int = 4
+    polish_grad_accum_steps: int = 4
+    polish_max_seq_len: int = 1792
+    polish_save_interval: int = 300
+    polish_output: str = "checkpoints/polish/latest.pt"
+
+    grpo_r2_steps: int = 300
+    grpo_r2_lr: float = 8e-6
+    grpo_r2_min_lr: float = 1e-6
+    grpo_r2_warmup_steps: int = 25
+    grpo_r2_kl_coef: float = 0.03
+    grpo_r2_eval_interval: int = 50
+    grpo_r2_eval_samples: int = 64
+    grpo_r2_save_interval: int = 50
+    grpo_r2_output: str = "checkpoints/grpo_r2/latest.pt"
+
     seed: int = 1337

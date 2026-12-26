@@ -1,4 +1,5 @@
 from __future__ import annotations
+import gzip
 import itertools
 import json
 import os
@@ -8,6 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator
+import fsspec
 import torch
 from datasets import load_dataset, load_dataset_builder
 from datasets.exceptions import DatasetNotFoundError
@@ -170,7 +172,7 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
     detected_builder = source.builder or getattr(builder, "name", None)
     if detected_builder not in ("parquet", "json", "arrow", "csv", "text"):
         detected_builder = "parquet" if files[0].split("?")[0].endswith(".parquet") else "json"
-    tmp_path = f"{manifest_path}.tmp"
+    tmp_path = f"{manifest_path}.{os.getpid()}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -194,9 +196,43 @@ def _shuffle_stream(ds, *, seed: int, buffer_size: int):
         return ds.shuffle(seed=seed, buffer_size=buffer_size)
 
 
+def _stream_jsonl_gz(files: list[str], *, seed: int = 0, buffer_size: int = 256) -> Iterator[dict]:
+    rng = random.Random(seed)
+    order = list(files)
+    rng.shuffle(order)
+    buf: list[dict] = []
+    for path in order:
+        try:
+            with fsspec.open(path, "rb") as raw:
+                with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+                    for line in gz:
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if len(buf) < buffer_size:
+                            buf.append(obj)
+                        else:
+                            idx = rng.randrange(buffer_size)
+                            yield buf[idx]
+                            buf[idx] = obj
+        except Exception:
+            continue
+    rng.shuffle(buf)
+    yield from buf
+
+
 def stream_source(source: Source, *, seed: int = 0, buffer_size: int = 1000, data_dir: str = "data") -> Iterator[dict]:
     files, builder = _source_files(source, data_dir)
-    cache_dir = os.path.join(data_dir, "cache")
+    if builder == "json" and files and all(f.split("?")[0].endswith(".json.gz") for f in files):
+        yield from _stream_jsonl_gz(files, seed=seed, buffer_size=min(buffer_size, 256))
+        return
+    rank_tag = os.environ.get("RANK", "")
+    cache_dir = os.path.join(data_dir, f"cache_r{rank_tag}" if rank_tag else "cache")
     os.makedirs(cache_dir, exist_ok=True)
     wrapped = [
         "blockcache://::" + path if path.startswith(("hf://", "http://", "https://")) else path

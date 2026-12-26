@@ -226,7 +226,11 @@ class BlockAttnRes(nn.Module):
     def forward(self, blocks: list[torch.Tensor], partial: torch.Tensor | None) -> torch.Tensor:
         sources = blocks if partial is None else blocks + [partial]
         if len(sources) == 1:
-            return sources[0]
+            out = sources[0]
+            if self.training:
+                zero = (self.query.sum() + self.key_norm.weight.sum()).to(dtype=out.dtype) * 0.0
+                return out + zero
+            return out
         V = torch.stack(sources, dim=0)
         K = self.key_norm(V)
         logits = torch.einsum("d,mbtd->mbt", self.query.float(), K.float())

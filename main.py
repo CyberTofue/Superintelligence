@@ -5,7 +5,9 @@ import torch.distributed as dist
 from checkpoints import stage_complete, stage_handoff_path, stage_paths
 from config import Config
 from grpo import train_grpo
+from grpo_r2 import train_grpo_r2
 from model import Model
+from polish import train_polish
 from sft import train_sft
 from tokenizer import load_tokenizer
 from train import _dist_info, train
@@ -61,8 +63,20 @@ def main():
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else stage_handoff_path(cfg, "sft")
         train_grpo(cfg, tokenizer, device, checkpoint=checkpoint)
 
-    if is_main and stage_complete(cfg, "grpo"):
-        print("Stage: done (grpo checkpoint exists)")
+    if is_main and stage_complete(cfg, "grpo") and not stage_complete(cfg, "polish"):
+        print("Stage: polish")
+        latest_polish, _, _ = stage_paths(cfg, "polish")
+        checkpoint = latest_polish if os.path.exists(latest_polish) else stage_handoff_path(cfg, "grpo")
+        train_polish(cfg, tokenizer, device, checkpoint=checkpoint)
+
+    if is_main and stage_complete(cfg, "polish") and not stage_complete(cfg, "grpo_r2"):
+        print("Stage: grpo_r2")
+        latest_grpo_r2, _, _ = stage_paths(cfg, "grpo_r2")
+        checkpoint = latest_grpo_r2 if os.path.exists(latest_grpo_r2) else stage_handoff_path(cfg, "polish")
+        train_grpo_r2(cfg, tokenizer, device, checkpoint=checkpoint)
+
+    if is_main and stage_complete(cfg, "grpo_r2"):
+        print("Stage: done (grpo_r2 checkpoint exists)")
 
     if is_ddp and dist.is_initialized():
         dist.destroy_process_group()

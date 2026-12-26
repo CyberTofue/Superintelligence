@@ -376,7 +376,11 @@ def load_checkpoint(path: str, model: Model, muon: Muon, adam: optim.AdamW, devi
     if "rng_torch" in payload:
         torch.set_rng_state(payload["rng_torch"].cpu())
     if payload.get("rng_cuda") is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all([s.cpu() for s in payload["rng_cuda"]])
+        cuda_states = [s.cpu() for s in payload["rng_cuda"]]
+        if len(cuda_states) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(cuda_states)
+        elif cuda_states:
+            torch.cuda.set_rng_state(cuda_states[0])
     return int(payload["step"]), int(payload["tokens_seen"])
 
 

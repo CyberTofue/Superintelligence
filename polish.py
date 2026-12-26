@@ -10,9 +10,9 @@ import torch
 import torch.nn.functional as F
 from datasets import load_dataset
 
-from checkpoints import build_payload, save_payload
+from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
-from export import _strip_compile_prefix, export_checkpoint
+from export import _strip_compile_prefix
 from model import Model
 from sft import (
     _arc_sft_stream,
@@ -410,53 +410,99 @@ def _pack_batch(samples: list[tuple[list[int], list[int], bool]], pad_id: int) -
     return ids, labels, is_replay
 
 
-def run_polish(
-    base_ckpt: str = "checkpoints/grpo/latest.pt",
-    out_dir: str = "checkpoints/polish_v4",
-    steps: int = 600,
-    lr: float = 1.8e-5,
-    min_lr: float = 1.8e-6,
-    warmup_steps: int = 35,
-    kl_coef: float = 0.50,
-    micro_batch_size: int = 4,
-    grad_accum_steps: int = 4,
-    max_seq_len: int = 1792,
-) -> str:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    cfg = Config()
-    cfg.attn_res_blocks = 0
+def _resolve_model_cfg(cfg: Config, payload, clean_state: dict[str, torch.Tensor]) -> Config:
+    model_cfg = copy.deepcopy(cfg)
+    ckpt_cfg = payload.get("config") if isinstance(payload, dict) else None
+    if isinstance(ckpt_cfg, dict) and ckpt_cfg.get("attn_res_blocks") is not None:
+        model_cfg.attn_res_blocks = int(ckpt_cfg["attn_res_blocks"])
+    if not any(k.startswith("final_attn_res.") for k in clean_state):
+        model_cfg.attn_res_blocks = 0
+    return model_cfg
 
-    tok = load_tokenizer(data_dir=cfg.data_dir)
+
+def train_polish(
+    cfg: Config,
+    tok,
+    device: torch.device | None = None,
+    checkpoint: str | None = None,
+) -> Model:
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 32000
 
-    payload = torch.load(base_ckpt, map_location=device, weights_only=False)
-    state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
-    clean_state = _strip_compile_prefix(state)
-    if not any(k.startswith("final_attn_res.") for k in clean_state):
-        cfg.attn_res_blocks = 0
-    model = Model(cfg).to(device)
-    model.load_state_dict(clean_state, strict=True)
+    steps = max(1, int(getattr(cfg, "polish_steps", 600)))
+    lr = float(getattr(cfg, "polish_lr", 1.8e-5))
+    min_lr = float(getattr(cfg, "polish_min_lr", 1.8e-6))
+    warmup_steps = min(int(getattr(cfg, "polish_warmup_steps", 35)), steps)
+    kl_coef = float(getattr(cfg, "polish_kl_coef", 0.50))
+    micro_batch_size = max(1, int(getattr(cfg, "polish_micro_batch_size", 4)))
+    grad_accum_steps = max(1, int(getattr(cfg, "polish_grad_accum_steps", 4)))
+    max_seq_len = min(int(getattr(cfg, "polish_max_seq_len", 1792)), int(cfg.max_seq_len))
+    save_interval = int(getattr(cfg, "polish_save_interval", 300))
+
+    latest_path, best_path, _ = stage_paths(cfg, "polish")
+    status = read_status(cfg, "polish")
+    load_path = checkpoint
+    if not load_path:
+        handoff = stage_handoff_path(cfg, "grpo")
+        load_path = latest_path if os.path.exists(latest_path) else handoff
+
+    start_step = 0
+    best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
+    payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
+    if payload is not None:
+        state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
+        clean_state = _strip_compile_prefix(state)
+        model_cfg = _resolve_model_cfg(cfg, payload, clean_state)
+        model = Model(model_cfg).to(device)
+        model.load_state_dict(clean_state, strict=True)
+    else:
+        model_cfg = copy.deepcopy(cfg)
+        model = Model(model_cfg).to(device)
 
     ref_model = copy.deepcopy(model).to(device=device, dtype=amp_dtype)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0)
+
+    if isinstance(payload, dict) and payload.get("stage") == "polish" and load_path == latest_path:
+        if "ref_model" in payload:
+            ref_model.load_state_dict(_strip_compile_prefix(payload["ref_model"]), strict=True)
+        if "optimizer" in payload:
+            optimizer.load_state_dict(payload["optimizer"])
+        start_step = int(payload.get("step", 0))
+        print(f"[polish] resumed {latest_path} at step {start_step}", flush=True)
+
+    if getattr(model.cfg, "tie_embeddings", True):
+        model.lm_head.weight = model.tok_emb.weight
+        ref_model.lm_head.weight = ref_model.tok_emb.weight
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0)
+    if start_step >= steps:
+        save_status(
+            cfg,
+            "polish",
+            complete=True,
+            step=start_step,
+            metric_name=status.get("metric_name", "ce_loss"),
+            latest_metric=status.get("latest_metric"),
+            best_metric=best_metric,
+        )
+        return model
 
-    math_iter = iter(_math_replay_stream(cfg, tok))
-    proc_iter = iter(_procedural_chat_and_math_stream(cfg.seed + 9001))
+    math_iter = iter(_math_replay_stream(model_cfg, tok))
+    proc_iter = iter(_procedural_chat_and_math_stream(model_cfg.seed + 9001 + start_step))
     chat_sources = [
-        (0.36, iter(_clean_nemotron_chat_think_stream(cfg, 6050))),
-        (0.20, iter(_clean_smoltalk_think_stream(cfg, "multi_turn_reasoning_if_think", 6500))),
-        (0.16, iter(_clean_smoltalk_think_stream(cfg, "smoltalk_systemchats_Qwen3_32B_think", 6600))),
-        (0.10, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100))),
-        (0.09, iter(_clean_smoltalk_no_think_stream(cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200))),
-        (0.09, iter(_clean_smoltalk_no_think_stream(cfg, "OpenHermes_2.5_no_think", 6300))),
+        (0.36, iter(_clean_nemotron_chat_think_stream(model_cfg, 6050 + start_step))),
+        (0.20, iter(_clean_smoltalk_think_stream(model_cfg, "multi_turn_reasoning_if_think", 6500 + start_step))),
+        (0.16, iter(_clean_smoltalk_think_stream(model_cfg, "smoltalk_systemchats_Qwen3_32B_think", 6600 + start_step))),
+        (0.10, iter(_clean_smoltalk_no_think_stream(model_cfg, "smoltalk_smollm3_everyday_conversations_no_think", 6100 + start_step))),
+        (0.09, iter(_clean_smoltalk_no_think_stream(model_cfg, "smoltalk_smollm3_smol_magpie_ultra_no_think", 6200 + start_step))),
+        (0.09, iter(_clean_smoltalk_no_think_stream(model_cfg, "OpenHermes_2.5_no_think", 6300 + start_step))),
     ]
     chat_weights = [w for w, _ in chat_sources]
-    rng = random.Random(cfg.seed + 12345)
+    rng = random.Random(model_cfg.seed + 12345 + start_step)
     recent_math_turns: list[tuple[str, str]] = []
 
     def next_sample() -> tuple[list[int], list[int], bool]:
@@ -489,11 +535,10 @@ def run_polish(
             if encoded is not None:
                 return encoded[0], encoded[1], rep
 
-    os.makedirs(out_dir, exist_ok=True)
     t0 = time.perf_counter()
     model.train()
 
-    for step in range(1, steps + 1):
+    for step in range(start_step + 1, steps + 1):
         if step <= warmup_steps:
             cur_lr = lr * step / max(1, warmup_steps)
         else:
@@ -534,22 +579,88 @@ def run_polish(
             ce_sum += float(ce_loss.item()) / grad_accum_steps
             kl_sum += float(kl_loss.item()) / grad_accum_steps
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         optimizer.step()
 
+        metrics = {"ce_loss": ce_sum, "kl_loss": kl_sum}
         if step == 1 or step % 25 == 0 or step == steps:
             dt = time.perf_counter() - t0
             print(f"polish step {step}/{steps} | ce {ce_sum:.4f} | kl {kl_sum:.4f} | lr {cur_lr:.2e} | {dt:.1f}s", flush=True)
 
-        if step == 300:
-            save_payload(os.path.join(out_dir, "step_300.pt"), build_payload(cfg, "polish", step, model, complete=False))
+        if save_interval > 0 and step % save_interval == 0 and step != steps:
+            if best_metric is None or ce_sum < best_metric:
+                best_metric = ce_sum
+                save_payload(
+                    best_path,
+                    build_payload(model_cfg, "polish", step, model, complete=False, metrics=metrics, ref_model=ref_model.state_dict(), optimizer=optimizer.state_dict()),
+                )
+            save_payload(
+                latest_path,
+                build_payload(model_cfg, "polish", step, model, complete=False, metrics=metrics, ref_model=ref_model.state_dict(), optimizer=optimizer.state_dict()),
+            )
+            save_status(cfg, "polish", complete=False, step=step, metric_name="ce_loss", latest_metric=ce_sum, best_metric=best_metric)
 
-    latest_path = os.path.join(out_dir, "latest.pt")
-    save_payload(latest_path, build_payload(cfg, "polish", steps, model, complete=True))
-    export_checkpoint(latest_path, os.path.join("exports", os.path.basename(out_dir), "latest"))
+        if step == steps:
+            if best_metric is None or ce_sum <= best_metric:
+                best_metric = ce_sum
+                save_payload(
+                    best_path,
+                    build_payload(model_cfg, "polish", step, model, complete=False, metrics=metrics, ref_model=ref_model.state_dict(), optimizer=optimizer.state_dict()),
+                )
+            save_payload(
+                latest_path,
+                build_payload(model_cfg, "polish", step, model, complete=True, metrics=metrics, ref_model=ref_model.state_dict(), optimizer=optimizer.state_dict()),
+            )
+            save_status(cfg, "polish", complete=True, step=step, metric_name="ce_loss", latest_metric=ce_sum, best_metric=best_metric)
+
     print(f"[polish] saved {latest_path}", flush=True)
+    return model
+
+
+def run_polish(
+    base_ckpt: str | None = None,
+    out_dir: str | None = None,
+    steps: int | None = None,
+    lr: float | None = None,
+    min_lr: float | None = None,
+    warmup_steps: int | None = None,
+    kl_coef: float | None = None,
+    micro_batch_size: int | None = None,
+    grad_accum_steps: int | None = None,
+    max_seq_len: int | None = None,
+) -> str:
+    cfg = Config()
+    if out_dir is not None:
+        cfg.polish_output = os.path.join(out_dir, "latest.pt")
+    if steps is not None:
+        cfg.polish_steps = steps
+    if lr is not None:
+        cfg.polish_lr = lr
+    if min_lr is not None:
+        cfg.polish_min_lr = min_lr
+    if warmup_steps is not None:
+        cfg.polish_warmup_steps = warmup_steps
+    if kl_coef is not None:
+        cfg.polish_kl_coef = kl_coef
+    if micro_batch_size is not None:
+        cfg.polish_micro_batch_size = micro_batch_size
+    if grad_accum_steps is not None:
+        cfg.polish_grad_accum_steps = grad_accum_steps
+    if max_seq_len is not None:
+        cfg.polish_max_seq_len = max_seq_len
+    tok = load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir)
+    train_polish(cfg, tok, checkpoint=base_ckpt)
+    latest_path, _, _ = stage_paths(cfg, "polish")
     return latest_path
 
 
 if __name__ == "__main__":
-    run_polish()
+    import sys
+    cfg = Config()
+    if len(sys.argv) > 1:
+        checkpoint = sys.argv[1]
+    else:
+        latest_polish, _, _ = stage_paths(cfg, "polish")
+        handoff = stage_handoff_path(cfg, "grpo")
+        checkpoint = latest_polish if os.path.exists(latest_polish) else (handoff if os.path.exists(handoff) else cfg.resume_path)
+    train_polish(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)
