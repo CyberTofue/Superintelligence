@@ -1,0 +1,69 @@
+{
+  "model": "plasmova/Superintelligence-1",
+  "version": "v1.1.0",
+  "parameters": 72900000,
+  "pretrain_tokens": 20000000000,
+  "context_length": 2048,
+  "dtype": "bfloat16",
+  "evaluated_at": "2026-12-26",
+  "reasoning": {
+    "gsm8k": {
+      "dataset": "openai/gsm8k",
+      "config": "main",
+      "split": "test",
+      "samples": 1319,
+      "pass_at_1": 0.1895,
+      "maj_at_8": 0.2358
+    },
+    "math_500": {
+      "dataset": "HuggingFaceH4/MATH-500",
+      "split": "test",
+      "samples": 500,
+      "pass_at_1": 0.04,
+      "maj_at_4": 0.068,
+      "maj_at_8": 0.072,
+      "pass_at_8": 0.19
+    }
+  },
+  "lm_eval_harness": {
+    "command": "lm_eval --model hf --model_args pretrained=plasmova/Superintelligence-1,trust_remote_code=True,dtype=bfloat16 --tasks arc_easy,arc_challenge,hellaswag,piqa,winogrande,sciq --batch_size 64",
+    "num_fewshot": 0,
+    "seed": 0,
+    "results": {
+      "arc_easy": {
+        "acc": 0.4751683501683502,
+        "acc_stderr": 0.0102,
+        "acc_norm": 0.4351851851851852,
+        "acc_norm_stderr": 0.0102
+      },
+      "arc_challenge": {
+        "acc": 0.23122866894197952,
+        "acc_stderr": 0.0123,
+        "acc_norm": 0.27303754266211605,
+        "acc_norm_stderr": 0.013
+      },
+      "hellaswag": {
+        "acc": 0.2929695279824736,
+        "acc_stderr": 0.0045,
+        "acc_norm": 0.3178649671380203,
+        "acc_norm_stderr": 0.0046
+      },
+      "piqa": {
+        "acc": 0.5870511425462459,
+        "acc_stderr": 0.0115,
+        "acc_norm": 0.5772578890097932,
+        "acc_norm_stderr": 0.0115
+      },
+      "winogrande": {
+        "acc": 0.5090765588003157,
+        "acc_stderr": 0.0141
+      },
+      "sciq": {
+        "acc": 0.794,
+        "acc_stderr": 0.0128,
+        "acc_norm": 0.759,
+        "acc_norm_stderr": 0.0135
+      }
+    }
+  }
+}
